@@ -12,6 +12,7 @@ import { Aedes } from "aedes";
 import mqtt from "mqtt";
 import type { ServerWebSocket } from "bun";
 import { CodexAssistant } from "./codex-assistant";
+import { synthesizeOpenJtalk } from "./open-jtalk";
 import { TurnCoordinator, type TurnToken } from "./turn-coordinator";
 import { RelaySecurity } from "./relay-security";
 import { EmbeddedMqttBroker } from "./mqtt-broker";
@@ -108,7 +109,7 @@ const evictlBin =
 const evictlIdentity = process.env.STACKCHAN_EVICTL_IDENTITY ?? "nukoevi";
 
 type StackChanAgentTransport = "mqtt" | "claude-code-channels" | "evictl" | "codex";
-type IrodoriTtsProvider = "stackchan-api" | "zerogpu-direct";
+type IrodoriTtsProvider = "stackchan-api" | "zerogpu-direct" | "open-jtalk";
 type IrodoriTtsAudioTransport = "auto" | "websocket" | "mqtt";
 type MqttQos = 0 | 1 | 2;
 
@@ -131,6 +132,7 @@ function stackChanAgentTransportFromEnv(): StackChanAgentTransport {
 
 function irodoriTtsProviderFromEnv(): IrodoriTtsProvider {
   const value = (process.env.STACKCHAN_IRODORI_TTS_PROVIDER ?? "").toLowerCase();
+  if (value === "open-jtalk") return "open-jtalk";
   if (value === "zerogpu" || value === "zerogpu-direct" || value === "direct")
     return "zerogpu-direct";
   if (value === "stackchan-api" || value === "api") return "stackchan-api";
@@ -249,7 +251,7 @@ type ClaudeReply = {
 type MqttAudioPublishSession = {
   id: string;
   text: string;
-  ttsProvider?: "irodori" | "macos-say";
+  ttsProvider?: "irodori" | "macos-say" | "open-jtalk";
   requestId?: string;
   kind?: "provisional" | "reply";
   chunkIndex?: number;
@@ -330,7 +332,7 @@ type TurnTrace = {
     synthesisDurationMs?: number;
     publishDurationMs?: number;
     durationMs?: number;
-    ttsProvider?: "irodori" | "macos-say";
+    ttsProvider?: "irodori" | "macos-say" | "open-jtalk";
     error?: string;
   }>;
   error?: string;
@@ -1386,7 +1388,7 @@ async function getOrCreateIrodoriOpusPackets(text: string) {
   if (inFlight) return await inFlight;
 
   const promise = (async () => {
-    const mp3 = await synthesizeIrodoriMp3(text);
+    const mp3 = await synthesizeAssistantAudio(text);
     const packets = encodeAudioToOpusPackets(mp3);
     setIrodoriOpusCache(text, packets);
     return packets;
@@ -1424,7 +1426,7 @@ async function warmFastProvisionalAudio() {
   fastProvisionalOpusWarmup = Promise.resolve()
     .then(async () => {
       const started = Date.now();
-      const mp3 = await synthesizeIrodoriMp3(fastProvisionalReplyText);
+      const mp3 = await synthesizeAssistantAudio(fastProvisionalReplyText);
       fastProvisionalOpusPackets = encodeMp3ToOpusPackets(mp3);
       setIrodoriOpusCache(fastProvisionalReplyText, fastProvisionalOpusPackets);
       log(
@@ -1643,7 +1645,7 @@ function cancelIrodoriWarmup(reason: string) {
 }
 
 async function warmIrodoriTts() {
-  if (!irodoriTtsEnabled) return;
+  if (!irodoriTtsEnabled || irodoriTtsProvider === "open-jtalk") return;
   if (irodoriWarmupInFlight) return await irodoriWarmupInFlight;
 
   const now = Date.now();
@@ -1700,7 +1702,14 @@ async function warmIrodoriTts() {
   await irodoriWarmupInFlight;
 }
 
-async function synthesizeIrodoriMp3(text: string) {
+async function synthesizeAssistantAudio(text: string) {
+  if (irodoriTtsProvider === "open-jtalk") {
+    return synthesizeOpenJtalk(text, {
+      dictionary: process.env.STACKCHAN_OPEN_JTALK_DICTIONARY,
+      voice: process.env.STACKCHAN_OPEN_JTALK_VOICE,
+      speed: Number(process.env.STACKCHAN_OPEN_JTALK_SPEED ?? "1"),
+    });
+  }
   cancelIrodoriWarmup("synthesis request started");
   let audioUrl: string;
   if (irodoriTtsProvider === "zerogpu-direct") {
@@ -1747,7 +1756,7 @@ async function sendStackChanAssistant(
   if (irodoriTtsEnabled) {
     try {
       log(`Irodori TTS request: ${normalized}`);
-      const mp3 = await awaitOwned(requestId, synthesizeIrodoriMp3(normalized));
+      const mp3 = await awaitOwned(requestId, synthesizeAssistantAudio(normalized));
       if (!canOutput(requestId)) return;
       const packets = encodeMp3ToOpusPackets(mp3);
       log(`Irodori TTS packets: ${packets.length}`);
@@ -1825,7 +1834,7 @@ async function publishMqttAssistantAudio(
     const useLocalTts =
       fastLocalTtsEnabled &&
       (!fastLocalTtsFirstChunkOnly || options.chunkIndex === undefined || options.chunkIndex === 0);
-    session.ttsProvider = useLocalTts ? "macos-say" : "irodori";
+    session.ttsProvider = useLocalTts ? "macos-say" : irodoriTtsProvider === "open-jtalk" ? "open-jtalk" : "irodori";
     log(
       `${session.ttsProvider} TTS request: ${audioId} transport=${irodoriTtsAudioTransport} ${text}`,
     );
@@ -1840,7 +1849,7 @@ async function publishMqttAssistantAudio(
       ? undefined
       : useLocalTts
         ? synthesizeMacOsSpeech(text)
-        : await awaitOwned(options.requestId, synthesizeIrodoriMp3(text));
+        : await awaitOwned(options.requestId, synthesizeAssistantAudio(text));
     session.synthesisFinishedAt = nowIso();
     session.synthesisDurationMs = Date.now() - synthesisStarted;
     const encodeStarted = Date.now();
@@ -2924,9 +2933,14 @@ if (httpServerEnabled) {
         return new Response("unauthorized", { status: 401 });
       if (codexMode && url.pathname.startsWith("/debug/")) return new Response("disabled", { status: 404 });
       if (codexMode && url.pathname === "/health") {
+        const last = recentMqttAudioPublishes.at(-1);
         return Response.json({ agentTransport: "codex",
           codex: { ready: codex?.status().ready, busy: codex?.status().busy, model: codex?.status().model },
           clients: stackChanSockets.size,
+          audio: { provider: irodoriTtsProvider, clients: stackChanAudioSockets.size,
+            queued: pendingMqttAssistantAudio.length, sending: mqttAssistantAudioSending,
+            last: last ? { generated: Boolean(last.synthesisFinishedAt), frames: last.total,
+              sent: last.published, failed: Boolean(last.error), transport: last.transport } : undefined },
         });
       }
       if (url.pathname === "/health") {
