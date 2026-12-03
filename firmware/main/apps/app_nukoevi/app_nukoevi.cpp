@@ -2069,8 +2069,8 @@ static bool send_chat_prompt(uint32_t request_id, bool has_image)
     doc["cmd"] = "chatPrompt";
     doc["data"]["id"] = request_id;
     doc["data"]["hasImage"] = has_image;
-    doc["data"]["text"] = has_image ? "ｽﾀｯｸﾁｬﾝのカメラ画像を見て、ぬこエビちゃんとして短く答えて。見えているものを一言で教えて。"
-                                    : "ぬこエビちゃんとして、短く挨拶して。";
+    doc["data"]["text"] = has_image ? "ｽﾀｯｸﾁｬﾝのカメラ画像を見て、よなろうとして短く答えて。見えているものを一言で教えて。"
+                                    : "よなろうとして、短く挨拶して。";
     return notify_json(doc);
 }
 
@@ -2207,8 +2207,8 @@ static bool send_evictl_chat_prompt(uint32_t request_id, bool has_image, std::st
     doc["cmd"] = "chatPrompt";
     doc["data"]["id"] = request_id;
     doc["data"]["hasImage"] = has_image;
-    doc["data"]["text"] = has_image ? "ｽﾀｯｸﾁｬﾝのカメラ画像を見て、ぬこエビちゃんとして短く答えて。見えているものを一言で教えて。"
-                                    : "ぬこエビちゃんとして、短く挨拶して。";
+    doc["data"]["text"] = has_image ? "ｽﾀｯｸﾁｬﾝのカメラ画像を見て、よなろうとして短く答えて。見えているものを一言で教えて。"
+                                    : "よなろうとして、短く挨拶して。";
     return post_evictl_bridge_json(doc, &response);
 }
 

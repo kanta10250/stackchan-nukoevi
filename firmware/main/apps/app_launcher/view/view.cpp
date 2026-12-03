@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <vector>
 
+LV_FONT_DECLARE(font_puhui_14_1);
+
 using namespace view;
 using namespace uitk;
 using namespace uitk::lvgl_cpp;
@@ -191,7 +193,10 @@ public:
         // Create floating label
         _label = std::make_unique<Label>(parent);
         _label->setTextColor(lv_color_hex(0x000000));
-        _label->setTextFont(&MontserratSemiBold26);
+        // Preserve the Latin font while supporting Japanese display names.
+        static lv_font_t label_font = MontserratSemiBold26;
+        label_font.fallback = &font_puhui_14_1;
+        _label->setTextFont(&label_font);
         _label->setAlign(LV_ALIGN_CENTER);
         _label->addFlag(LV_OBJ_FLAG_FLOATING);
         _label->setOpa(233);
@@ -351,7 +356,7 @@ void LauncherView::init(std::vector<mooncake::AppProps_t> appPorps)
             });
 
             // Keep track of data for helpers
-            icon_label_texts.push_back(props.info.name);
+            icon_label_texts.push_back(props.info.name == "NUKOEVI" ? "よなろう" : props.info.name);
 
             uint32_t color = 0xDADADA;
             if (props.info.userData != nullptr) {
