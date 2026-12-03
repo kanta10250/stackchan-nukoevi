@@ -130,7 +130,7 @@ for (const withTts of [false, true]) test(`relay isolates STT, cancellation and 
     });
     if (withTts) {
       audio = new WebSocket(`ws://127.0.0.1:${httpPort}/audio`, { headers: {
-        Authorization: `Bearer ${deviceToken}`, "Device-Id": "44:1b:f6:e2:83:d8",
+        Authorization: `Bearer ${deviceToken}`, "Device-Id": "441BF6E283D8",
       } });
       audio.addEventListener("message", (event) => {
         if (typeof event.data === "string") messages.push(JSON.parse(event.data));

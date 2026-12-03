@@ -74,7 +74,7 @@ const irodoriTtsParallelChunks = Math.max(
 );
 const irodoriTtsAudioTransport = irodoriTtsAudioTransportFromEnv();
 const stackChanAudioWsWaitMs = Number(process.env.STACKCHAN_AUDIO_WS_WAIT_MS ?? "0");
-const stackChanAudioMqttFallback = process.env.STACKCHAN_AUDIO_MQTT_FALLBACK !== "0";
+const stackChanAudioMqttFallback = process.env.STACKCHAN_AUDIO_MQTT_FALLBACK === "1";
 const xiaozhiListeningStaleMs = Number(
   process.env.STACKCHAN_XIAOZHI_LISTENING_STALE_MS ?? "120000",
 );
@@ -102,7 +102,7 @@ const fastProvisionalReplyText = normalizeText(
 const fastProvisionalAudioWsWaitMs = Number(
   process.env.STACKCHAN_FAST_PROVISIONAL_AUDIO_WS_WAIT_MS ?? "0",
 );
-const fastProvisionalMqttFallback = process.env.STACKCHAN_FAST_PROVISIONAL_MQTT_FALLBACK !== "0";
+const fastProvisionalMqttFallback = process.env.STACKCHAN_FAST_PROVISIONAL_MQTT_FALLBACK === "1";
 const evictlBin =
   process.env.STACKCHAN_EVICTL_BIN ?? `${homedir()}/ghq/github.com/schroneko/evictl/bin/evictl`;
 const evictlIdentity = process.env.STACKCHAN_EVICTL_IDENTITY ?? "nukoevi";
@@ -140,7 +140,7 @@ function irodoriTtsProviderFromEnv(): IrodoriTtsProvider {
 }
 
 function irodoriTtsAudioTransportFromEnv(): IrodoriTtsAudioTransport {
-  const value = (process.env.STACKCHAN_IRODORI_TTS_AUDIO_TRANSPORT ?? "auto").toLowerCase();
+  const value = (process.env.STACKCHAN_IRODORI_TTS_AUDIO_TRANSPORT ?? "websocket").toLowerCase();
   if (value === "mqtt") return "mqtt";
   if (value === "ws" || value === "websocket") return "websocket";
   return "auto";
@@ -1139,6 +1139,12 @@ function normalizeDeviceId(value: string) {
   return value.replace(/[^0-9a-f]/gi, "").toLowerCase();
 }
 
+function sameDeviceId(left: string, right: string) {
+  if (left === right) return true;
+  const mac = /^(?:[0-9a-f]{12}|(?:[0-9a-f]{2}:){5}[0-9a-f]{2})$/i;
+  return mac.test(left) && mac.test(right) && normalizeDeviceId(left) === normalizeDeviceId(right);
+}
+
 function sendStackChanText(
   ws: ServerWebSocket<StackChanConnection>,
   sessionId: string,
@@ -1860,7 +1866,7 @@ async function publishMqttAssistantAudio(
     if (!canOutput(options.requestId) || assistantAudioCanceled(generation)) return;
     const token = options.requestId ? turns.find(options.requestId) : undefined;
     const audioSockets = allowWebSocketAudio ? Array.from(stackChanAudioSockets)
-      .filter((ws) => !token || ws.data.deviceId === token.deviceId) : [];
+      .filter((ws) => !token || sameDeviceId(ws.data.deviceId, token.deviceId)) : [];
     if (audioSockets.length > 0) {
       session.transport = "ws";
       session.frameDelayMs = irodoriTtsFrameDelayMs;
