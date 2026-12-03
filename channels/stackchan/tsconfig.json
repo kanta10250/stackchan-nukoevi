@@ -1,0 +1,19 @@
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "Preserve",
+    "moduleResolution": "bundler",
+    "types": [
+      "bun"
+    ],
+    "skipLibCheck": true,
+    "noEmit": true,
+    "lib": [
+      "ESNext"
+    ]
+  },
+  "include": [
+    "*.ts",
+    "tests/*.ts"
+  ]
+}

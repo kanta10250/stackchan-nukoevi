@@ -1,6 +1,6 @@
 # My Stack-chan
 
-M5Stack CoreS3を使用した、個人向けのカスタムStack-chanプロジェクトです。
+M5Stack CoreS3 を使用した、個人向けのカスタム Stack-chan プロジェクトです。
 
 [schroneko/stackchan-nukoevi](https://github.com/schroneko/stackchan-nukoevi) をベースに、ファームウェアや音声通信などを自分の環境に合わせてカスタマイズしています。
 
@@ -26,7 +26,7 @@ M5Stack CoreS3を使用した、個人向けのカスタムStack-chanプロジ�
 
 ## License
 
-本プロジェクトにはMITライセンスが適用されるコードが含まれています。
+本プロジェクトには MIT ライセンスが適用されるコードが含まれています。
 
 著作権・ライセンスの詳細については、[LICENSE](LICENSE) および [NOTICE.md](NOTICE.md) を参照してください。
 

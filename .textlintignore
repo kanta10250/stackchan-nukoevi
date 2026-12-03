@@ -1,5 +1,9 @@
 .git
 node_modules
+**/node_modules/**
+firmware/components/**
+firmware/managed_components/**
+firmware/xiaozhi-esp32/**
 .build
 dist
 build

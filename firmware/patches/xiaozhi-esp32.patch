@@ -292,3 +292,34 @@ index 7bc917b..874b137 100644
  };
  
  #endif // I2C_DEVICE_H
+
+diff --git a/main/ota.cc b/main/ota.cc
+--- a/main/ota.cc
++++ b/main/ota.cc
+@@ -46,6 +46,12 @@
+ std::string Ota::GetCheckVersionUrl() {
++    // An explicitly configured relay takes precedence over an older saved OTA URL.
++    const std::string relay_origin = CONFIG_NUKOEVI_RELAY_BASE_URL;
++    if (!relay_origin.empty()) {
++        return relay_origin + "/ota/";
++    }
++
+     Settings settings("wifi", false);
+     std::string url = settings.GetString("ota_url");
+     if (url.empty()) {
+         url = CONFIG_OTA_URL;
+     }
+@@ -67,6 +73,13 @@
+     http->SetHeader("User-Agent", user_agent);
+     http->SetHeader("Accept-Language", Lang::CODE);
+     http->SetHeader("Content-Type", "application/json");
++    // Send the device credential only to the explicitly configured local relay.
++    const std::string relay_origin = CONFIG_NUKOEVI_RELAY_BASE_URL;
++    const std::string relay_token = CONFIG_NUKOEVI_RELAY_TOKEN;
++    if (!relay_origin.empty() && GetCheckVersionUrl().rfind(relay_origin + "/", 0) == 0 &&
++        relay_token.size() >= 32) {
++        http->SetHeader("Authorization", std::string("Bearer ") + relay_token);
++    }
+
+     return http;
+ }
