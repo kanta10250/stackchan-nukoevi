@@ -51,12 +51,16 @@ void AppSetup::onOpen()
 
     _menu_sections = {
         {
+            "Navigation",
+            {{"Home", [this]() { close(); }}},
+        },
+        {
             "Wi-Fi",
             {{"Change Wi-Fi",
               [&]() {
                   _destroy_menu    = true;
                   _need_warm_reset = true;
-                  _worker          = std::make_unique<WifiSetupWorker>();
+                  _worker          = std::make_unique<WifiSetupWorker>([this]() { close(); });
               }}},
         },
         {
@@ -143,7 +147,7 @@ void AppSetup::onOpen()
     if (open_wifi_setup) {
         _destroy_menu    = true;
         _need_warm_reset = true;
-        _worker          = std::make_unique<WifiSetupWorker>();
+        _worker          = std::make_unique<WifiSetupWorker>([this]() { close(); });
     } else {
         _menu_page = std::make_unique<view::SelectMenuPage>(_menu_sections);
     }
