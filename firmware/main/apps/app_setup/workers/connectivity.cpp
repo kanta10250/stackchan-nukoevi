@@ -11,6 +11,7 @@
 #include <mooncake_log.h>
 #include <hal/hal.h>
 #include <memory>
+#include <utility>
 
 using namespace smooth_ui_toolkit::lvgl_cpp;
 using namespace setup_workers;
@@ -18,7 +19,7 @@ using namespace stackchan;
 
 static std::string _tag = "Setup-Connectivity";
 
-WifiSetupWorker::WifiSetupWorker()
+WifiSetupWorker::WifiSetupWorker(std::function<void()> onGoHome) : _on_go_home(std::move(onGoHome))
 {
     GetHAL().setWifiProvisioningActive(GetHAL().isWifiProvisioningBoot());
     _state       = State::AppDownload;
@@ -32,6 +33,14 @@ WifiSetupWorker::WifiSetupWorker()
     avatar->rightEye().setVisible(false);
     avatar->mouth().setVisible(false);
     GetStackChan().attachAvatar(std::move(avatar));
+
+    _btn_home = std::make_unique<Button>(lv_screen_active());
+    apply_button_common_style(*_btn_home);
+    _btn_home->setSize(142, 42);
+    _btn_home->align(LV_ALIGN_BOTTOM_MID, 0, -8);
+    _btn_home->label().setText(_on_go_home ? "Home" : "Back");
+    _btn_home->setHidden(true);
+    _btn_home->onClick().connect([this]() { _home_requested = true; });
 }
 
 WifiSetupWorker::~WifiSetupWorker()
@@ -44,7 +53,26 @@ WifiSetupWorker::~WifiSetupWorker()
 void WifiSetupWorker::update()
 {
     cleanup_ui();
+    if (_home_requested) {
+        // Finish on the owning app loop so the click callback cannot destroy its own UI.
+        GetHAL().setWifiProvisioningActive(false);
+        _btn_home->setHidden(true);
+        if (_on_go_home) {
+            _on_go_home();
+        } else {
+            _is_done = true;
+        }
+        return;
+    }
+
     update_state();
+
+    const bool show_home = _state != State::AppDownload;
+    _btn_home->setHidden(!show_home);
+    if (show_home) {
+        // Setup panels and avatar decorations may be recreated after Bluetooth events.
+        _btn_home->moveForeground();
+    }
 }
 
 void WifiSetupWorker::update_state()
@@ -170,7 +198,7 @@ void WifiSetupWorker::update_state()
 
                 data.btn_id = std::make_unique<Button>(lv_screen_active());
                 apply_button_common_style(*data.btn_id);
-                data.btn_id->align(LV_ALIGN_CENTER, 0, -20);
+                data.btn_id->align(LV_ALIGN_CENTER, 0, -42);
                 data.btn_id->setSize(262, 52);
                 data.btn_id->onClick().connect([]() {
                     auto& avatar = GetStackChan().avatar();
@@ -182,7 +210,7 @@ void WifiSetupWorker::update_state()
                 data.info = std::make_unique<Label>(lv_screen_active());
                 data.info->setTextFont(&lv_font_montserrat_24);
                 data.info->setTextColor(lv_color_hex(0x26206A));
-                data.info->align(LV_ALIGN_BOTTOM_MID, 0, -26);
+                data.info->align(LV_ALIGN_BOTTOM_MID, 0, -66);
                 data.info->setTextAlign(LV_TEXT_ALIGN_CENTER);
                 data.info->setText(config_server_started ? "Look for me in the app\nto start setup."
                                                         : "Bluetooth failed.\nRestart to retry.");

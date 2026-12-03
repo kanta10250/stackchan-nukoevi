@@ -71,7 +71,7 @@ private:
  */
 class WifiSetupWorker : public WorkerBase {
 public:
-    WifiSetupWorker();
+    explicit WifiSetupWorker(std::function<void()> onGoHome = {});
     ~WifiSetupWorker();
     void update() override;
 
@@ -89,6 +89,10 @@ private:
 
     uint32_t _last_tick = 0;
     bool _is_first_in   = false;
+
+    std::function<void()> _on_go_home;
+    std::unique_ptr<uitk::lvgl_cpp::Button> _btn_home;
+    bool _home_requested = false;
 
     AppConfigEvent _last_app_config_event = AppConfigEvent::None;
     int _app_config_signal_id             = -1;
