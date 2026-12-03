@@ -6,7 +6,8 @@
   "bin": "./server.ts",
   "scripts": {
     "start": "bun server.ts",
-    "test": "bun test tests"
+    "test": "bun test tests",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.1",

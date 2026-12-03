@@ -5,17 +5,26 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { spawnSync } from "child_process";
 import { randomUUID } from "crypto";
-import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { createServer } from "net";
 import { homedir, tmpdir } from "os";
 import { Aedes } from "aedes";
 import mqtt from "mqtt";
+import type { ServerWebSocket } from "bun";
+import { CodexAssistant } from "./codex-assistant";
+import { TurnCoordinator, type TurnToken } from "./turn-coordinator";
+import { RelaySecurity } from "./relay-security";
+import { EmbeddedMqttBroker } from "./mqtt-broker";
+import { writePrivate } from "./private-state";
+import { z } from "zod";
 
 const host = process.env.STACKCHAN_CHANNEL_HOST ?? "0.0.0.0";
 const publicHost = process.env.STACKCHAN_PUBLIC_HOST ?? "192.168.1.10";
 const port = Number(process.env.STACKCHAN_CHANNEL_PORT ?? "18080");
 const httpServerEnabled = process.env.STACKCHAN_HTTP_SERVER_ENABLED !== "0";
 const assistantTimeoutMs = Number(process.env.STACKCHAN_REPLY_TIMEOUT_MS ?? "120000");
+if (!Number.isInteger(assistantTimeoutMs) || assistantTimeoutMs < 100 || assistantTimeoutMs > 300000)
+  throw new Error("STACKCHAN_REPLY_TIMEOUT_MS must be 100–300000 milliseconds");
 const upstreamOtaUrl =
   process.env.STACKCHAN_UPSTREAM_OTA_URL ?? "https://api.tenclass.net/xiaozhi/ota/";
 const statePath =
@@ -98,7 +107,7 @@ const evictlBin =
   process.env.STACKCHAN_EVICTL_BIN ?? `${homedir()}/ghq/github.com/schroneko/evictl/bin/evictl`;
 const evictlIdentity = process.env.STACKCHAN_EVICTL_IDENTITY ?? "nukoevi";
 
-type StackChanAgentTransport = "mqtt" | "claude-code-channels" | "evictl";
+type StackChanAgentTransport = "mqtt" | "claude-code-channels" | "evictl" | "codex";
 type IrodoriTtsProvider = "stackchan-api" | "zerogpu-direct";
 type IrodoriTtsAudioTransport = "auto" | "websocket" | "mqtt";
 type MqttQos = 0 | 1 | 2;
@@ -112,6 +121,7 @@ function mqttQosFromEnv(value: string): MqttQos {
 
 function stackChanAgentTransportFromEnv(): StackChanAgentTransport {
   const value = (process.env.STACKCHAN_AGENT_TRANSPORT ?? "").toLowerCase();
+  if (value === "codex") return "codex";
   if (value === "evictl") return "evictl";
   if (value === "mqtt") return "mqtt";
   if (value === "direct" || value === "claude" || value === "claude-code-channels")
@@ -137,7 +147,43 @@ function irodoriTtsAudioTransportFromEnv(): IrodoriTtsAudioTransport {
 }
 
 const stackChanAgentTransport = stackChanAgentTransportFromEnv();
-const directMcpChannel = stackChanAgentTransport !== "mqtt";
+const codexMode = stackChanAgentTransport === "codex";
+const directMcpChannel = stackChanAgentTransport === "claude-code-channels";
+const localProvider = directMcpChannel || stackChanAgentTransport === "evictl";
+const deviceToken = process.env.STACKCHAN_DEVICE_TOKEN ?? "";
+const adminToken = process.env.STACKCHAN_ADMIN_TOKEN ?? "";
+const deviceIp = process.env.STACKCHAN_DEVICE_IP ?? "";
+if (codexMode && (!deviceIp || !deviceToken || !adminToken))
+  throw new Error("Codex mode requires STACKCHAN_DEVICE_IP, STACKCHAN_DEVICE_TOKEN and STACKCHAN_ADMIN_TOKEN");
+const security = new RelaySecurity(deviceIp, deviceToken, adminToken);
+const turns = new TurnCoordinator();
+const codex = codexMode ? new CodexAssistant({
+  stateDir: process.env.STACKCHAN_CODEX_STATE_DIR ?? `${homedir()}/.local/state/stackchan-codex-conversation`,
+  timeoutMs: assistantTimeoutMs,
+  log: (message) => log(message),
+}) : undefined;
+const upstreamMessageSchema = z.object({
+  type: z.string().min(1).max(64),
+  state: z.string().max(64).optional(),
+  text: z.string().optional(),
+  session_id: z.string().max(256).optional(),
+}).passthrough();
+const upstreamMcpSchema = z.object({
+  id: z.union([z.string().max(256), z.number().int()]).optional(),
+  method: z.string().max(128).optional(),
+}).passthrough();
+function canOutput(requestId?: string) {
+  if (!requestId?.startsWith("turn-")) return !codexMode || !requestId;
+  return Boolean(turns.find(requestId));
+}
+
+function awaitOwned<T>(requestId: string | undefined, promise: Promise<T>): Promise<T> {
+  if (!requestId?.startsWith("turn-")) return promise;
+  const token = turns.find(requestId);
+  // Attach rejection handling even if cancellation happened before this call.
+  if (!token) { void promise.catch(() => {}); return Promise.reject(new Error("Turn cancelled")); }
+  return turns.wait(token, promise);
+}
 
 type StackChanRequest = {
   id: string;
@@ -158,6 +204,8 @@ type StackChanConnection = {
   transcript?: string;
   claudeAsked?: boolean;
   turnClosing?: boolean;
+  connectionId?: string;
+  turn?: TurnToken;
   helloMessage?: string;
 };
 
@@ -193,6 +241,7 @@ type NukoeviMqttEvent = {
 };
 
 type ClaudeReply = {
+  cancelled?: boolean;
   text: string;
   speechHandled: boolean;
 };
@@ -597,12 +646,17 @@ function pushMqttBrokerEvent(event: Omit<MqttBrokerEvent, "ts">) {
 
 function loadUpstreamConfigs() {
   try {
-    const data = JSON.parse(readFileSync(statePath, "utf8")) as Record<string, UpstreamConfig>;
+    if (!existsSync(statePath)) return;
+    const data = z.record(z.string(), z.object({ url: z.url(), token: z.string(), version: z.number().int().min(1) }))
+      .parse(JSON.parse(readFileSync(statePath, "utf8")));
     for (const [key, config] of Object.entries(data)) {
       if (config?.url) upstreamConfigs.set(key, config);
     }
     log(`loaded upstream config cache: ${upstreamConfigs.size}`);
-  } catch {}
+  } catch {
+    if (codexMode) throw new Error("Invalid relay state cache");
+    log("Relay state cache unavailable");
+  }
 }
 
 function saveUpstreamConfigs() {
@@ -610,8 +664,7 @@ function saveUpstreamConfigs() {
   for (const [key, config] of upstreamConfigs) {
     data[key] = config;
   }
-  mkdirSync(statePath.replace(/\/[^/]+$/, ""), { recursive: true });
-  writeFileSync(statePath, JSON.stringify(data, null, 2));
+  writePrivate(statePath, JSON.stringify(data, null, 2));
 }
 
 function nowIso() {
@@ -619,6 +672,7 @@ function nowIso() {
 }
 
 function log(message: string) {
+  if (codexMode && process.env.STACKCHAN_LOG_CONTENT !== "1") return;
   const line = `stackchan channel: ${message}\n`;
   process.stderr.write(line);
   if (!logPath) return;
@@ -627,8 +681,16 @@ function log(message: string) {
   } catch {}
 }
 
-function startEmbeddedMqttBroker() {
+let secureBroker: EmbeddedMqttBroker | undefined;
+async function startEmbeddedMqttBroker() {
   if (!mqttEnabled || !mqttEmbedded) return;
+  if (codexMode) {
+    secureBroker = new EmbeddedMqttBroker({ host: mqttBrokerHost, port: mqttPort,
+      topicPrefix: mqttTopicPrefix, deviceToken, adminToken,
+      allowedAddresses: [deviceIp, "127.0.0.1", "::1"], log });
+    await secureBroker.start();
+    return;
+  }
   void Aedes.createBroker()
     .then((broker) => {
       broker.on("client", (client) => {
@@ -653,7 +715,7 @@ function startEmbeddedMqttBroker() {
       });
       broker.on("unsubscribe", (subscriptions, client) => {
         const clientId = client?.id ?? "unknown";
-        const topics = subscriptions.map((sub) => sub.topic);
+        const topics = subscriptions;
         mqttBrokerSubscriptions.set(
           clientId,
           (mqttBrokerSubscriptions.get(clientId) ?? []).filter((topic) => !topics.includes(topic)),
@@ -692,6 +754,7 @@ async function ensureMqtt() {
   mqttClient = mqtt.connect(mqttUrl, {
     clientId: `stackchan-relay-${randomUUID()}`,
     reconnectPeriod: 1000,
+    ...(codexMode ? { username: "stackchan-relay", password: adminToken } : {}),
   });
 
   mqttClient.on("message", (topic, payload) => {
@@ -709,7 +772,7 @@ async function ensureMqtt() {
   mqttReady = new Promise((resolve) => {
     mqttClient?.once("connect", () => {
       log(`MQTT connected: ${mqttUrl}`);
-      const topics = mqttInputHandlerEnabled && directMcpChannel
+      const topics = mqttInputHandlerEnabled && localProvider
         ? [mqttOutputTopic, mqttInputTopic, mqttStateTopic]
         : [mqttOutputTopic, mqttStateTopic];
       mqttClient?.subscribe(topics, (err) => {
@@ -741,7 +804,7 @@ function mqttEvent(
 
 async function publishMqtt(topic: string, event: NukoeviMqttEvent, qos: MqttQos = 0) {
   const client = await ensureMqtt();
-  if (!client) return;
+  if (!client || !canOutput(event.correlation_id ?? (event.id?.startsWith("turn-") ? event.id : undefined))) return;
   await new Promise<void>((resolve) => {
     client.publish(topic, JSON.stringify(event), { qos }, (err) => {
       if (err) log(`MQTT publish failed: ${topic} ${err}`);
@@ -827,6 +890,7 @@ function markAssistantAudioCanceled(
 }
 
 async function handleMqttOutput(raw: string) {
+  if (codexMode) return;
   let event: NukoeviMqttEvent;
   try {
     event = JSON.parse(raw) as NukoeviMqttEvent;
@@ -842,6 +906,7 @@ async function handleMqttOutput(raw: string) {
   if (consumeLocalOutput(event)) return;
 
   const requestId = event.correlation_id ?? event.id ?? "";
+  if (!canOutput(requestId)) return;
   const entry = requestId ? pending.get(requestId) : undefined;
   if (entry) {
     const trace = turnTracesByRequest.get(requestId);
@@ -865,6 +930,7 @@ async function handleMqttOutput(raw: string) {
 }
 
 async function handleMqttState(raw: string) {
+  if (codexMode) return;
   let event: NukoeviMqttEvent;
   try {
     event = JSON.parse(raw) as NukoeviMqttEvent;
@@ -910,7 +976,7 @@ async function handleMqttState(raw: string) {
 
 async function handleMqttInput(raw: string) {
   log(`MQTT input received: direct=${directMcpChannel ? 1 : 0} handler=${mqttInputHandlerEnabled ? 1 : 0}`);
-  if (!directMcpChannel || !mqttInputHandlerEnabled) return;
+  if (codexMode || !localProvider || !mqttInputHandlerEnabled) return;
 
   let event: NukoeviMqttEvent;
   try {
@@ -1543,7 +1609,7 @@ function assertIrodoriNotRateLimited(label: string) {
 
 async function requestIrodoriSynthesis(url: URL, label: string, signal?: AbortSignal) {
   assertIrodoriNotRateLimited(label);
-  const response = await fetch(url, { signal });
+  const response = await fetch(url, { signal: signal ?? AbortSignal.timeout(30000) });
   const body = await response.text();
   if (!response.ok) {
     const reason = `${response.status} ${body}`;
@@ -1649,6 +1715,7 @@ async function synthesizeIrodoriMp3(text: string) {
   }
 
   const audioResponse = await fetch(audioUrl, {
+    signal: AbortSignal.timeout(30000),
     headers: irodoriTtsProvider === "zerogpu-direct" ? irodoriZeroGpuHeaders() : undefined,
   });
   if (!audioResponse.ok) {
@@ -1661,7 +1728,9 @@ async function sendStackChanAssistant(
   ws: ServerWebSocket<StackChanConnection>,
   sessionId: string,
   text: string,
+  requestId?: string,
 ) {
+  if (!canOutput(requestId)) return;
   const normalized = normalizeText(text);
   if (!normalized) return;
 
@@ -1672,10 +1741,12 @@ async function sendStackChanAssistant(
   if (irodoriTtsEnabled) {
     try {
       log(`Irodori TTS request: ${normalized}`);
-      const mp3 = await synthesizeIrodoriMp3(normalized);
+      const mp3 = await awaitOwned(requestId, synthesizeIrodoriMp3(normalized));
+      if (!canOutput(requestId)) return;
       const packets = encodeMp3ToOpusPackets(mp3);
       log(`Irodori TTS packets: ${packets.length}`);
       for (const packet of packets) {
+        if (!canOutput(requestId)) return;
         ws.send(packet);
         if (irodoriTtsFrameDelayMs > 0) {
           await sleep(irodoriTtsFrameDelayMs);
@@ -1686,12 +1757,12 @@ async function sendStackChanAssistant(
     }
   }
 
-  sendJson(ws, { session_id: sessionId, type: "tts", state: "stop" });
+  if (canOutput(requestId)) sendJson(ws, { session_id: sessionId, type: "tts", state: "stop" });
 }
 
-async function sendStackChanAssistantSafe(ws: ServerWebSocket<StackChanConnection>, text: string) {
+async function sendStackChanAssistantSafe(ws: ServerWebSocket<StackChanConnection>, text: string, requestId?: string) {
   try {
-    await sendStackChanAssistant(ws, ws.data.sessionId, text);
+    await sendStackChanAssistant(ws, ws.data.sessionId, text, requestId);
   } catch (err) {
     log(`StackChan assistant speech failed: ${err}`);
   }
@@ -1707,7 +1778,7 @@ async function publishMqttAssistantAudio(
     originalText?: string;
   } = {},
 ) {
-  if (!mqttEnabled || !irodoriTtsEnabled) return;
+  if (!mqttEnabled || !irodoriTtsEnabled || !canOutput(options.requestId)) return;
 
   const generation = assistantAudioGeneration;
   const audioId = randomUUID();
@@ -1755,23 +1826,24 @@ async function publishMqttAssistantAudio(
     const synthesisStarted = Date.now();
     session.synthesisStartedAt = nowIso();
     let packets = provisional
-      ? await getFastProvisionalOpusPackets(text)
+      ? await awaitOwned(options.requestId, getFastProvisionalOpusPackets(text))
       : useLocalTts
         ? undefined
-        : await getOrCreateIrodoriOpusPackets(text);
+        : await awaitOwned(options.requestId, getOrCreateIrodoriOpusPackets(text));
     const audio = packets
       ? undefined
       : useLocalTts
         ? synthesizeMacOsSpeech(text)
-        : await synthesizeIrodoriMp3(text);
+        : await awaitOwned(options.requestId, synthesizeIrodoriMp3(text));
     session.synthesisFinishedAt = nowIso();
     session.synthesisDurationMs = Date.now() - synthesisStarted;
     const encodeStarted = Date.now();
     if (!packets) {
+      if (!audio) throw new Error("Missing synthesized audio");
       packets = encodeAudioToOpusPackets(audio);
       if (!useLocalTts) setIrodoriOpusCache(text, packets);
     }
-    if (assistantAudioCanceled(generation)) {
+    if (assistantAudioCanceled(generation) || !canOutput(options.requestId)) {
       markAssistantAudioCanceled(session, trace, audioId, started);
       return;
     }
@@ -1782,10 +1854,13 @@ async function publishMqttAssistantAudio(
     const allowWebSocketAudio = irodoriTtsAudioTransport !== "mqtt";
     const audioWsWaitMs = provisional ? fastProvisionalAudioWsWaitMs : stackChanAudioWsWaitMs;
     if (allowWebSocketAudio && stackChanAudioSockets.size === 0 && audioWsWaitMs > 0) {
-      await waitForStackChanAudioSockets(audioWsWaitMs);
+      await awaitOwned(options.requestId, waitForStackChanAudioSockets(audioWsWaitMs));
     }
 
-    const audioSockets = allowWebSocketAudio ? Array.from(stackChanAudioSockets) : [];
+    if (!canOutput(options.requestId) || assistantAudioCanceled(generation)) return;
+    const token = options.requestId ? turns.find(options.requestId) : undefined;
+    const audioSockets = allowWebSocketAudio ? Array.from(stackChanAudioSockets)
+      .filter((ws) => !token || ws.data.deviceId === token.deviceId) : [];
     if (audioSockets.length > 0) {
       session.transport = "ws";
       session.frameDelayMs = irodoriTtsFrameDelayMs;
@@ -1809,10 +1884,7 @@ async function publishMqttAssistantAudio(
         ws.send(startMessage);
       }
       for (let i = 0; i < packets.length; i++) {
-        if (assistantAudioCanceled(generation)) {
-          for (const ws of audioSockets) {
-            ws.send(stopMessage);
-          }
+        if (assistantAudioCanceled(generation) || !canOutput(options.requestId)) {
           markAssistantAudioCanceled(session, trace, audioId, started);
           return;
         }
@@ -1832,6 +1904,7 @@ async function publishMqttAssistantAudio(
           await sleep(irodoriTtsFrameDelayMs);
         }
       }
+      if (!canOutput(options.requestId) || assistantAudioCanceled(generation)) return;
       for (const ws of audioSockets) {
         ws.send(stopMessage);
       }
@@ -1847,7 +1920,7 @@ async function publishMqttAssistantAudio(
         `${session.ttsProvider} MQTT audio packets: ${audioId} total=${packets.length} qos=${mqttAudioQos} delay=${irodoriTtsMqttFrameDelayMs} synthesis=${session.synthesisDurationMs} encode=${session.encodeDurationMs}`,
       );
       for (let i = 0; i < packets.length; i++) {
-        if (assistantAudioCanceled(generation)) {
+        if (assistantAudioCanceled(generation) || !canOutput(options.requestId)) {
           markAssistantAudioCanceled(session, trace, audioId, started);
           return;
         }
@@ -1963,7 +2036,7 @@ function queueMqttAssistantAudio(
   options: { requestId?: string; kind?: "provisional" | "reply" } = {},
 ) {
   const normalized = normalizeText(text);
-  if (!normalized || !mqttEnabled || !irodoriTtsEnabled) return;
+  if (!normalized || !mqttEnabled || !irodoriTtsEnabled || !canOutput(options.requestId)) return;
   const chunks = splitAssistantAudioText(normalized);
   if (options.kind !== "provisional") {
     void prewarmIrodoriOpusChunks(chunks);
@@ -2025,6 +2098,7 @@ async function speakStackChanAssistant(
   const normalized = normalizeText(text);
   if (!normalized) return;
 
+  if (!canOutput(options.requestId)) return;
   trimPendingAssistantSpeech();
   if (mqttEnabled && irodoriTtsEnabled) {
     lastAssistantSpeech = { text: normalized, queued: false, ts: nowIso() };
@@ -2062,17 +2136,15 @@ async function speakStackChanAssistant(
 
   lastAssistantSpeech = { text: normalized, queued: false, ts: nowIso() };
   for (const ws of Array.from(stackChanSockets)) {
-    void sendStackChanAssistantSafe(ws, normalized);
+    void sendStackChanAssistantSafe(ws, normalized, options.requestId);
   }
 }
 
-function finishStackChanTurn(ws: ServerWebSocket<StackChanConnection>) {
-  if (ws.data.turnClosing) return;
-  ws.data.turnClosing = true;
-  setTimeout(() => {
-    ws.data.upstream?.close();
-    ws.data.upstream = undefined;
-    ws.data.turnClosing = false;
+function finishStackChanTurn(ws: ServerWebSocket<StackChanConnection>, token?: TurnToken, owned = ws.data.upstream) {
+  if (!token || !turns.current(token)) return;
+  turns.schedule(token, () => {
+    owned?.close();
+    if (ws.data.upstream === owned) ws.data.upstream = undefined;
   }, 300);
 }
 
@@ -2105,7 +2177,8 @@ async function fetchUpstreamOta(req: Request) {
   const body = await req.text();
   const response = await fetch(upstreamOtaUrl, {
     method: req.method,
-    headers: headerObject(req.headers),
+    headers: Object.fromEntries(Object.entries(headerObject(req.headers)).filter(([key]) =>
+      !codexMode || !["authorization", "cookie"].includes(key.toLowerCase()))),
     body: req.method === "GET" || req.method === "HEAD" ? undefined : body,
   });
   const text = await response.text();
@@ -2137,7 +2210,7 @@ function localOtaResponse(upstream: Record<string, unknown>, version: number) {
     ...upstream,
     websocket: {
       url: `ws://${publicHost}:${port}/xiaozhi`,
-      token: "",
+      token: codexMode ? deviceToken : "",
       version,
     },
   };
@@ -2212,104 +2285,46 @@ async function askClaude(
   sessionId: string,
   deviceId: string,
 ): Promise<ClaudeReply> {
-  const id = randomUUID();
-  const started = Date.now();
-  const listenStart = latestXiaozhiEvent(sessionId, "listen", "start");
-  const listenStop = latestXiaozhiEvent(sessionId, "listen", "stop");
-  const stt = latestUpstreamMessage(sessionId, "stt");
-  rememberTurnTrace({
-    requestId: id,
-    source: socket ? "stackchan" : "http",
-    sessionId,
-    deviceId,
-    text,
-    status: "pending",
-    listenStartedAt: listenStart?.ts,
-    listenStoppedAt: listenStop?.ts,
-    sttAt: stt?.ts ?? nowIso(),
-    audioChunks: [],
-  });
-  return await new Promise<ClaudeReply>((resolve) => {
-    const timer = setTimeout(() => {
-      pending.delete(id);
-      const trace = turnTracesByRequest.get(id);
-      if (trace) {
-        trace.status = "timeout";
-        trace.error = "assistant timeout";
-      }
-      resolve({ text: "時間がかかりすぎちゃったの。もう一回話しかけてね。", speechHandled: false });
-    }, assistantTimeoutMs);
-
-    pending.set(id, {
-      id,
-      sessionId,
-      deviceId,
-      createdAt: started,
-      socket,
-      resolve: (value) => {
-        clearTimeout(timer);
-        pending.delete(id);
-        const trace = turnTracesByRequest.get(id);
-        if (trace) {
-          trace.replyText = value.text;
-          if (!trace.replyToolAt) trace.replyToolAt = nowIso();
-          if (value.speechHandled) trace.status = "replied";
-        }
-        resolve(value);
-      },
-    });
-
-    if (socket) {
-      void speakFastProvisionalReply(id, sessionId, deviceId).catch((err) => {
-        log(`failed to speak provisional StackChan reply: ${err}`);
-      });
-    }
-
-    const event = mqttEvent("input.text", text, {
-      id,
-      source: socket ? "stackchan" : "http",
-      channel: socket ? "stackchan" : "openai-compatible",
-      session_id: sessionId,
-      device_id: deviceId,
-      target: "claude",
-    });
-
-    void publishMqttInput(event).catch((err) => {
-      log(`failed to publish MQTT input: ${err}`);
-    });
-
-    if (!directMcpChannel) {
-      log(`waiting MQTT output: ${id}`);
-      return;
-    }
-
-    void emitChannel(text, {
-      source: "stackchan",
-      request_id: id,
-      session_id: sessionId,
-      device_id: deviceId,
-      user: "stackchan",
-    }).catch((err) => {
-      clearTimeout(timer);
-      pending.delete(id);
-      const trace = turnTracesByRequest.get(id);
-      if (trace) {
-        trace.status = "error";
-        trace.error = String(err);
-      }
-      log(`failed to deliver inbound to Claude: ${err}`);
-      resolve({
-        text: "Claude Code Channels に送れなかったの。Mac 側を確認してね。",
-        speechHandled: false,
-      });
+  const token = socket?.data.turn ?? turns.begin({ deviceId, sessionId, connectionId: randomUUID() });
+  const id = token.requestId;
+  const outcome = await turns.run(token, assistantTimeoutMs, async (signal) => {
+    if (codex) return { text: await codex.reply(text, undefined, signal), speechHandled: false };
+    return new Promise<ClaudeReply>((resolve) => {
+      const cancel = () => { pending.delete(id); resolve({ text: "", speechHandled: true, cancelled: true }); };
+      signal.addEventListener("abort", cancel, { once: true });
+      pending.set(id, { id, sessionId, deviceId, createdAt: Date.now(), socket,
+        resolve: (reply) => { signal.removeEventListener("abort", cancel); pending.delete(id); resolve(reply); } });
+      const event = mqttEvent("input.text", text, { id, source: socket ? "stackchan" : "http",
+        channel: "stackchan", session_id: sessionId, device_id: deviceId, target: "claude" });
+      void publishMqttInput(event).catch(() => { pending.get(id)?.resolve({ text: "送信できませんでした。", speechHandled: false }); });
+      if (localProvider) void emitChannel(text, { source: "stackchan", request_id: id,
+        session_id: sessionId, device_id: deviceId, user: "stackchan" }).catch(() => {
+          pending.get(id)?.resolve({ text: "会話サービスへ接続できませんでした。", speechHandled: false });
+        });
     });
   });
+  if (!turns.current(token) || outcome.kind === "cancelled") return { text: "", speechHandled: true, cancelled: true };
+  if (outcome.kind === "failed") return { text: outcome.code === "timeout"
+    ? "時間がかかりすぎちゃったの。もう一回話しかけてね。" : "会話サービスへ接続できませんでした。", speechHandled: false };
+  if (codex && canOutput(id)) {
+    const event = mqttEvent("output.text", outcome.text, { correlation_id: id, source: "stackchan-relay",
+      target: "stackchan", session_id: token.sessionId, device_id: token.deviceId });
+    rememberLocalOutput(event);
+    await publishMqttOutput(event);
+    if (canOutput(id)) await speakStackChanAssistant(outcome.text, false, { requestId: id });
+    return { text: outcome.text, speechHandled: true };
+  }
+  return outcome;
 }
 
 class UpstreamConnection {
   private ws?: WebSocket;
   private opened?: Promise<void>;
   private suppressResponse = false;
+  private closed = false;
+  private handshakeTimer?: ReturnType<typeof setTimeout>;
+  private connectTimer?: ReturnType<typeof setTimeout>;
+  private connectReject?: (error: Error) => void;
   private needsHelloReplay: boolean;
   private wsHasConnected = false;
   private handshaking = false;
@@ -2327,12 +2342,13 @@ class UpstreamConnection {
 
   async send(value: string | Uint8Array | ArrayBuffer | Buffer) {
     await this.ensureOpen();
+    if (this.closed || this.local.data.upstream !== this) return;
     if (this.handshaking) {
       if (typeof value === "string") {
         try {
           const parsed = JSON.parse(value as string);
           if (parsed.type === "mcp") {
-            this.ws?.send(value);
+            this.ws?.send(typeof value === "string" ? value : new Uint8Array(value));
             this.mcpResponseCount++;
             if (this.mcpResponseCount >= 2) {
               this.completeHandshake();
@@ -2341,6 +2357,7 @@ class UpstreamConnection {
           }
         } catch {}
       }
+      if (this.pendingMessages.length >= 64) throw new Error("Upstream handshake queue full");
       this.pendingMessages.push(value);
       if (this.handshakePromise) await this.handshakePromise;
       return;
@@ -2349,16 +2366,23 @@ class UpstreamConnection {
       try {
         const parsed = JSON.parse(value as string);
         if (parsed.type === "hello") {
-          this.ws?.send(value);
+          this.ws?.send(typeof value === "string" ? value : new Uint8Array(value));
           this.startHandshake("hello sent to upstream");
           return;
         }
       } catch {}
     }
-    this.ws?.send(value);
+    this.ws?.send(typeof value === "string" ? value : new Uint8Array(value));
   }
 
   close() {
+    this.closed = true;
+    clearTimeout(this.handshakeTimer);
+    clearTimeout(this.connectTimer);
+    this.connectReject?.(new Error("Upstream closed"));
+    this.connectReject = undefined;
+    this.pendingMessages = [];
+    this.handshakeResolve?.();
     this.ws?.close();
   }
 
@@ -2370,8 +2394,9 @@ class UpstreamConnection {
       this.handshakeResolve = r;
     });
     log(`upstream handshake started: ${reason}`);
-    setTimeout(() => {
-      if (this.handshaking) {
+    clearTimeout(this.handshakeTimer);
+    this.handshakeTimer = setTimeout(() => {
+      if (!this.closed && this.handshaking) {
         this.completeHandshake();
         log("upstream handshake timeout forced");
       }
@@ -2379,21 +2404,24 @@ class UpstreamConnection {
   }
 
   private completeHandshake() {
+    clearTimeout(this.handshakeTimer);
+    if (this.closed) return;
     this.handshaking = false;
     log(`upstream handshake complete, flushing ${this.pendingMessages.length} queued messages`);
     for (const msg of this.pendingMessages) {
-      this.ws?.send(msg);
+      this.ws?.send(typeof msg === "string" ? msg : new Uint8Array(msg));
     }
     this.pendingMessages = [];
     this.handshakeResolve?.();
   }
 
   private async ensureOpen() {
+    if (this.closed) throw new Error("Upstream is closed");
     if (this.ws?.readyState === WebSocket.OPEN) return;
     if (this.local.data.turnClosing) return;
     if (this.opened) return await this.opened;
 
-    this.opened = new Promise((resolve, reject) => {
+    this.opened = new Promise<void>((resolve, reject) => {
       const headers: Record<string, string> = {
         "Protocol-Version": String(this.config.version || this.local.data.protocolVersion || "1"),
         "Device-Id": this.local.data.deviceId,
@@ -2403,13 +2431,16 @@ class UpstreamConnection {
       if (authorization) headers.Authorization = authorization;
 
       const ws = new WebSocket(this.config.url, { headers });
-      const timer = setTimeout(() => {
+      this.connectReject = reject;
+      this.connectTimer = setTimeout(() => {
         ws.close();
         reject(new Error(`upstream connect timeout: ${this.config.url}`));
       }, 10000);
 
       ws.addEventListener("open", () => {
-        clearTimeout(timer);
+        clearTimeout(this.connectTimer);
+        this.connectReject = undefined;
+        if (this.closed) { ws.close(); reject(new Error("Upstream closed during connect")); return; }
         this.ws = ws;
         log(`upstream connected: ${this.config.url}`);
         if ((this.needsHelloReplay || this.wsHasConnected) && this.local.data.helloMessage) {
@@ -2419,12 +2450,15 @@ class UpstreamConnection {
         this.wsHasConnected = true;
         resolve();
       });
-      ws.addEventListener("message", (event) => this.handleMessage(event.data));
+      ws.addEventListener("message", (event) => { if (this.ws === ws) this.handleMessage(event.data); });
       ws.addEventListener("close", (event) => {
         log(`upstream disconnected code=${event.code} reason=${event.reason}`);
         if (this.ws === ws) this.ws = undefined;
       });
       ws.addEventListener("error", () => {
+        clearTimeout(this.connectTimer);
+        this.connectReject = undefined;
+        ws.close();
         reject(new Error(`upstream connect failed: ${this.config.url}`));
       });
     }).finally(() => {
@@ -2435,6 +2469,8 @@ class UpstreamConnection {
   }
 
   private handleMessage(data: unknown) {
+    if (this.closed || this.local.data.upstream !== this) return;
+    if (this.local.data.turn && !turns.current(this.local.data.turn)) return;
     if (typeof data !== "string") {
       const bytes =
         data instanceof ArrayBuffer
@@ -2442,6 +2478,7 @@ class UpstreamConnection {
           : data instanceof Uint8Array
             ? data.byteLength
             : 0;
+      if (!bytes || bytes > 65536) return;
       xiaozhiAudioFramesOut += 1;
       xiaozhiAudioBytesOut += bytes;
       lastXiaozhiAudioOut = {
@@ -2454,13 +2491,16 @@ class UpstreamConnection {
       return;
     }
 
-    let message: { type?: string; state?: string; text?: string; session_id?: string };
+    if (Buffer.byteLength(data) > 65536) return;
+    let value: unknown;
     try {
-      message = JSON.parse(data);
+      value = JSON.parse(data);
     } catch {
-      if (!this.suppressResponse) this.local.send(data);
       return;
     }
+    const parsedMessage = upstreamMessageSchema.safeParse(value);
+    if (!parsedMessage.success) return;
+    const message = parsedMessage.data;
 
     lastUpstreamTextMessage = {
       type: message.type,
@@ -2477,33 +2517,47 @@ class UpstreamConnection {
       `upstream -> xiaozhi: type=${message.type ?? ""} state=${message.state ?? ""} text=${lastUpstreamTextMessage.textPreview ?? ""}`,
     );
 
+    if (codexMode && message.type === "mcp") {
+      const parsedRequest = upstreamMcpSchema.safeParse(message.payload);
+      if (!parsedRequest.success) return;
+      const request = parsedRequest.data;
+      if (request.method && !["initialize", "tools/list"].includes(request.method)) {
+        this.ws?.send(JSON.stringify({ type: "mcp", payload: { jsonrpc: "2.0", id: request.id,
+          error: { code: -32601, message: "Device actions are disabled on the speech upstream" } } }));
+        return;
+      }
+    }
+
     if (message.type === "hello") {
       if (message.session_id) this.local.data.sessionId = message.session_id;
       this.local.send(data);
       return;
     }
 
-    if (message.type === "stt" && message.text) {
+    if (message.type === "stt" && typeof message.text === "string") {
       const transcript = normalizeText(message.text);
-      if (!transcript) return;
-      this.local.data.transcript = transcript;
-      sendStackChanText(this.local, this.local.data.sessionId, transcript, "user");
+      if (!transcript || Buffer.byteLength(transcript) > 24000 || !this.local.data.turn ||
+          !turns.current(this.local.data.turn)) return;
       if (!this.local.data.claudeAsked) {
         this.local.data.claudeAsked = true;
+        this.local.data.transcript = transcript;
+        sendStackChanText(this.local, this.local.data.sessionId, transcript, "user");
         lastDirectStackChanInput = {
           text: transcript,
           sessionId: this.local.data.sessionId,
           deviceId: this.local.data.deviceId,
           ts: Date.now(),
         };
+        const token = this.local.data.turn;
         void askClaude(transcript, this.local, this.local.data.sessionId, this.local.data.deviceId)
           .then((reply) => {
-            if (!reply.speechHandled) void sendStackChanAssistantSafe(this.local, reply.text);
+            if (!reply.cancelled && turns.current(token) && !reply.speechHandled)
+              void sendStackChanAssistantSafe(this.local, reply.text, token.requestId);
           })
           .catch((err) => {
             log(`failed to deliver StackChan STT to Claude: ${err}`);
           })
-          .finally(() => finishStackChanTurn(this.local));
+          .finally(() => finishStackChanTurn(this.local, token, this));
         this.suppressResponse = true;
         this.abortUpstream();
       }
@@ -2857,8 +2911,18 @@ if (httpServerEnabled) {
   Bun.serve<StackChanConnection>({
     hostname: host,
     port,
+    maxRequestBodySize: 65536,
     async fetch(req, server) {
       const url = new URL(req.url);
+      if (codexMode && !security.authorize(req, server.requestIP(req)?.address ?? ""))
+        return new Response("unauthorized", { status: 401 });
+      if (codexMode && url.pathname.startsWith("/debug/")) return new Response("disabled", { status: 404 });
+      if (codexMode && url.pathname === "/health") {
+        return Response.json({ agentTransport: "codex",
+          codex: { ready: codex?.status().ready, busy: codex?.status().busy, model: codex?.status().model },
+          clients: stackChanSockets.size,
+        });
+      }
       if (url.pathname === "/health") {
         refreshXiaozhiListeningState();
         const xiaozhiListeningAgeMs =
@@ -3034,6 +3098,7 @@ if (httpServerEnabled) {
       return new Response("not found", { status: 404 });
     },
     websocket: {
+      maxPayloadLength: 65536,
       open(ws) {
         if (ws.data.kind === "audio") {
           stackChanAudioSockets.add(ws);
@@ -3065,9 +3130,26 @@ if (httpServerEnabled) {
           );
           return;
         }
+        if ((typeof message === "string" ? Buffer.byteLength(message) : message.byteLength) > 65536) {
+          ws.close(1009, "Message too large"); return;
+        }
+        let control: { type?: string; state?: string } | undefined;
+        if (typeof message === "string") {
+          try { control = z.object({ type: z.string(), state: z.string().optional() }).passthrough().parse(JSON.parse(message)); }
+          catch { ws.close(1007, "Invalid control message"); return; }
+        }
+        if (control?.type === "listen" && control.state === "start") {
+          const old = ws.data.upstream;
+          if (ws.data.turn) { old?.close(); ws.data.upstream = undefined; }
+          ws.data.connectionId ??= randomUUID();
+          ws.data.turn = turns.begin({ deviceId: ws.data.deviceId, sessionId: ws.data.sessionId,
+            connectionId: ws.data.connectionId });
+        }
         if (!ws.data.upstream) {
           ws.data.upstream = new UpstreamConnection(ws, config);
         }
+        const ownedUpstream = ws.data.upstream;
+        const ownedTurn = ws.data.turn;
         try {
           if (typeof message === "string") {
             let parsed: { type?: string; state?: string };
@@ -3104,7 +3186,7 @@ if (httpServerEnabled) {
               });
             }
             log(`xiaozhi -> upstream: ${message}`);
-            await ws.data.upstream.send(message);
+            await ownedUpstream.send(message);
             return;
           }
           const payload = message instanceof ArrayBuffer ? message : message.slice().buffer;
@@ -3116,8 +3198,9 @@ if (httpServerEnabled) {
             sessionId: ws.data.sessionId,
             deviceId: ws.data.deviceId,
           };
-          await ws.data.upstream.send(payload);
+          await ownedUpstream.send(payload);
         } catch (err) {
+          if (ws.data.upstream !== ownedUpstream || (ownedTurn && !turns.current(ownedTurn))) return;
           log(`upstream send failed: ${err}`);
           sendStackChanText(
             ws,
@@ -3134,6 +3217,7 @@ if (httpServerEnabled) {
           return;
         }
         stackChanSockets.delete(ws);
+        if (ws.data.connectionId) turns.cancelConnection(ws.data.connectionId);
         ws.data.upstream?.close();
         clearXiaozhiListening("socket-close", ws.data.sessionId, ws.data.deviceId);
         log(`disconnected ${ws.data.deviceId} code=${code} reason=${reason}`);
@@ -3149,8 +3233,16 @@ if (httpServerEnabled) {
 
 const transport = new StdioServerTransport();
 loadUpstreamConfigs();
-startEmbeddedMqttBroker();
+await startEmbeddedMqttBroker();
 void ensureMqtt();
 if (directMcpChannel) {
   await mcp.connect(transport);
 }
+
+for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => {
+  turns.close(); codex?.close();
+  for (const ws of [...stackChanSockets, ...stackChanAudioSockets]) ws.close();
+  mqttClient?.end(true);
+  void secureBroker?.close().finally(() => process.exit(0));
+  setTimeout(() => process.exit(0), 1000).unref();
+});
