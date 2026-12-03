@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   node:
     runs-on: ubuntu-latest
@@ -39,9 +43,15 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun audit
       - run: bun run typecheck
-      - run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y ffmpeg
+      - name: Install audio test dependencies
+        timeout-minutes: 5
+        run: |
+          if command -v ffmpeg >/dev/null 2>&1; then
+            ffmpeg -version
+            exit 0
+          fi
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install --no-install-recommends -y ffmpeg
       - run: bun test tests
       - run: bun build ./server.ts --target=bun --outfile=/tmp/stackchan-channel.js
   firmware-native:
