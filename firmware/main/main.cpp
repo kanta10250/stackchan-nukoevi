@@ -21,6 +21,10 @@ extern "C" void app_main(void)
 
     // HAL init
     GetHAL().init();
+    const bool wifi_provisioning_boot = GetHAL().consumeWifiProvisioningBootRequest();
+    if (wifi_provisioning_boot) {
+        GetHAL().clearWarmRebootRequest();
+    }
 
     // Setup ui hal
     ui_hal::on_delay([](uint32_t ms) { GetHAL().delay(ms); });
@@ -35,8 +39,13 @@ extern "C" void app_main(void)
     GetMooncake().installApp(std::make_unique<AppEzdata>());
     GetMooncake().installApp(std::make_unique<AppDance>());
     const auto nukoevi_app_id = GetMooncake().installApp(std::make_unique<AppNukoevi>());
-    GetMooncake().installApp(std::make_unique<AppSetup>());
-    GetMooncake().openApp(nukoevi_app_id);
+    const auto setup_app_id = GetMooncake().installApp(std::make_unique<AppSetup>());
+    if (wifi_provisioning_boot) {
+        AppSetup::requestOpenWifiSetup();
+        GetMooncake().openApp(setup_app_id);
+    } else {
+        GetMooncake().openApp(nukoevi_app_id);
+    }
 
     // Main loop
     while (1) {

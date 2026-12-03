@@ -197,9 +197,9 @@ static int _audio_ws_sample_rate = 16000;
 static int _audio_ws_frame_duration = 60;
 static int _audio_ws_total = 0;
 static int _audio_ws_received = 0;
-static constexpr const char* _mqtt_output_broker_host = "192.168.1.5";
+static constexpr const char* _mqtt_output_broker_host = CONFIG_NUKOEVI_RELAY_HOST;
 static constexpr int _mqtt_output_broker_port = 18883;
-static constexpr const char* _audio_ws_host = "192.168.1.5";
+static constexpr const char* _audio_ws_host = _mqtt_output_broker_host;
 static constexpr int _audio_ws_port = 18080;
 static constexpr const char* _mqtt_input_topic = "nukoevi/input/text";
 static constexpr const char* _mqtt_output_topic = "nukoevi/output/text";
@@ -846,6 +846,8 @@ static void audio_ws_connect_task(void*)
     const auto device_id = GetHAL().getFactoryMacString();
     ws->SetHeader("Device-Id", device_id.c_str());
     ws->SetHeader("Client-Id", device_id.c_str());
+    const std::string authorization = std::string("Bearer ") + CONFIG_NUKOEVI_RELAY_TOKEN;
+    ws->SetHeader("Authorization", authorization.c_str());
     ws->SetReceiveBufferSize(4096);
     ws->OnConnected([]() { publish_mqtt_state("audio.ws.connected", "connected"); });
     ws->OnDisconnected([]() { publish_mqtt_state("audio.ws.disconnected", "disconnected"); });
@@ -923,7 +925,7 @@ static void mqtt_output_connect_task(void*)
     bool connected = false;
     if (_mqtt_output_client) {
         const auto client_id = "nukoevi-stackchan-" + GetHAL().getFactoryMacString();
-        connected = _mqtt_output_client->Connect(_mqtt_output_broker_host, _mqtt_output_broker_port, client_id, "", "");
+        connected = _mqtt_output_client->Connect(_mqtt_output_broker_host, _mqtt_output_broker_port, client_id, "stackchan-device", CONFIG_NUKOEVI_RELAY_TOKEN);
     }
     if (!connected) {
         _mqtt_output_connected = false;

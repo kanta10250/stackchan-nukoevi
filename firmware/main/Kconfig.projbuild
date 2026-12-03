@@ -18,6 +18,18 @@ config NUKOEVI_EVI_BRIDGE_ENDPOINT
     string "Nukoevi evictl bridge URL"
     default "http://192.168.0.2:8787/"
 
+config NUKOEVI_RELAY_HOST
+    string "Nukoevi relay LAN host"
+    default ""
+
+config NUKOEVI_RELAY_BASE_URL
+    string "Nukoevi relay HTTP origin (no trailing slash)"
+    default ""
+
+config NUKOEVI_RELAY_TOKEN
+    string "Nukoevi device token (private sdkconfig only)"
+    default ""
+
 config NUKOEVI_EXTERNAL_LED_LEFT_GPIO
     int "Nukoevi left external LED PWM GPIO"
     default 9
