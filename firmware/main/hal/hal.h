@@ -14,6 +14,7 @@
 #include <smooth_lvgl.hpp>
 #include <array>
 #include "utils/wifi_connect/provisioning_window.h"
+#include "utils/wifi_connect/provisioning_boot.h"
 #include <lvgl_image.h>
 #include <string_view>
 #include <freertos/FreeRTOS.h>
@@ -228,6 +229,9 @@ public:
     bool isBleConnected();
     bool notifyBleConfig(std::string_view json);
     bool startAppConfigServer();
+    void requestWifiProvisioningReboot();
+    bool consumeWifiProvisioningBootRequest() { return _wifi_provisioning_boot.ConsumeRequest(); }
+    bool isWifiProvisioningBoot() const { return _wifi_provisioning_boot.IsActive(); }
     void setWifiProvisioningActive(bool active) {
         if (active) _wifi_provisioning_window.Open(millis());
         else _wifi_provisioning_window.Close();
@@ -313,6 +317,7 @@ public:
 
 private:
     ProvisioningWindow _wifi_provisioning_window;
+    ProvisioningBoot _wifi_provisioning_boot;
     bool _xiaozhi_start_requested = false;
     bool _xiaozhi_background_started = false;
     bool _xiaozhi_listen_requested = false;

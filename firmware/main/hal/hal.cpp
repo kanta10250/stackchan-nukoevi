@@ -89,6 +89,13 @@ void Hal::reboot()
     esp_restart();
 }
 
+void Hal::requestWifiProvisioningReboot()
+{
+    _wifi_provisioning_boot.Request();
+    mclog::tagInfo(_tag, "reboot into Wi-Fi provisioning before conversation tasks start");
+    esp_restart();
+}
+
 static void _confirm_ota_image_if_stable()
 {
     constexpr uint32_t ota_confirm_delay_ms = 20000;

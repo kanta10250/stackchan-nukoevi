@@ -1,5 +1,6 @@
 #include "wifi_station.h"
 #include "provisioning_window.h"
+#include "provisioning_boot.h"
 #include <esp_timer.h>
 #include <ssid_manager.h>
 #include <wifi_manager.h>
@@ -140,6 +141,61 @@ static void provisioning_from_hotspot_creates_one_station_interface()
     assert(wifi.station_interfaces == 1);
 }
 
+static void normal_boot_does_not_enter_provisioning_or_write_storage()
+{
+    Settings::Reset();
+    ProvisioningBoot boot;
+    assert(!boot.ConsumeRequest());
+    assert(!boot.IsActive());
+    assert(Settings::writes == 0);
+}
+
+static void requested_setup_is_active_only_after_reboot()
+{
+    Settings::Reset();
+    ProvisioningBoot running;
+    assert(!running.ConsumeRequest());
+    running.Request();
+    running.Request();
+    assert(!running.IsActive());
+    assert(Settings::writes == 1);
+    ProvisioningBoot next;
+    assert(next.ConsumeRequest());
+    assert(next.IsActive());
+    assert(next.ConsumeRequest());
+    assert(Settings::writes == 2);
+}
+
+static void cancellation_or_failure_does_not_create_a_provisioning_boot_loop()
+{
+    Settings::Reset();
+    ProvisioningBoot running;
+    running.Request();
+    ProvisioningBoot setup;
+    assert(setup.ConsumeRequest());
+    // Even if setup fails or is cancelled, its request was consumed before UI.
+    ProvisioningBoot restart;
+    assert(!restart.ConsumeRequest());
+    restart.Request();
+    ProvisioningBoot retry;
+    assert(retry.ConsumeRequest());
+}
+
+static void provisioning_request_preserves_other_device_settings()
+{
+    Settings::Reset();
+    Settings account("app_config", true);
+    account.SetBool("is_configed", true);
+    Settings other("other_namespace", true);
+    other.SetBool("wifi_boot", true);
+    ProvisioningBoot boot;
+    boot.Request();
+    ProvisioningBoot setup;
+    assert(setup.ConsumeRequest());
+    assert(account.GetBool("is_configed"));
+    assert(other.GetBool("wifi_boot"));
+}
+
 int main()
 {
     ProvisioningWindow window;
@@ -158,5 +214,9 @@ int main()
     successful_connection_notifies_once_and_preserves_board_wifi();
     fallback_network_does_not_report_requested_network_as_success();
     provisioning_from_hotspot_creates_one_station_interface();
-    std::cout << "Wi-Fi provisioning: 6 tests passed\n";
+    normal_boot_does_not_enter_provisioning_or_write_storage();
+    requested_setup_is_active_only_after_reboot();
+    cancellation_or_failure_does_not_create_a_provisioning_boot_loop();
+    provisioning_request_preserves_other_device_settings();
+    std::cout << "Wi-Fi provisioning: 10 tests passed\n";
 }

@@ -20,7 +20,7 @@ static std::string _tag = "Setup-Connectivity";
 
 WifiSetupWorker::WifiSetupWorker()
 {
-    GetHAL().setWifiProvisioningActive(true);
+    GetHAL().setWifiProvisioningActive(GetHAL().isWifiProvisioningBoot());
     _state       = State::AppDownload;
     _last_state  = State::None;
     _is_first_in = true;
@@ -49,6 +49,13 @@ void WifiSetupWorker::update()
 
 void WifiSetupWorker::update_state()
 {
+    if (!GetHAL().isWifiProvisioningBoot()) {
+        // Closing the conversation screen leaves its shared audio/network tasks
+        // alive. A clean boot avoids competing for Bluetooth controller RAM.
+        GetHAL().requestWifiProvisioningReboot();
+        return;
+    }
+
     switch (_state) {
         case State::AppDownload: {
             if (_is_first_in) {
