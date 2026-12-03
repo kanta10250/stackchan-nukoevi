@@ -2052,7 +2052,9 @@ function queueMqttAssistantAudio(
 ) {
   const normalized = normalizeText(text);
   if (!normalized || !mqttEnabled || !irodoriTtsEnabled || !canOutput(options.requestId)) return;
-  const chunks = splitAssistantAudioText(normalized);
+  // The device closes the audio socket at stop. Local synthesis is fast enough
+  // to send the whole reply as one stream instead of closing between sentences.
+  const chunks = irodoriTtsProvider === "open-jtalk" ? [normalized] : splitAssistantAudioText(normalized);
   if (options.kind !== "provisional") {
     void prewarmIrodoriOpusChunks(chunks);
   }

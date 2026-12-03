@@ -23,9 +23,12 @@ async function until(check: () => boolean | Promise<boolean>, timeout = 5000) {
 }
 const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 
-for (const withTts of [false, true]) test(`relay isolates STT, cancellation and output (TTS=${withTts})`, async () => {
+for (const mode of ["off", "stackchan-api", "open-jtalk"] as const) test(`relay isolates STT, cancellation and output (TTS=${mode})`, async () => {
+  const withTts = mode !== "off";
+  const provider = mode === "open-jtalk" ? "open-jtalk" : "stackchan-api";
+  const firstText = mode === "open-jtalk" ? "こんにちは。今日は音声を確認します。" : "first";
   const directory = mkdtempSync(join(tmpdir(), "stackchan-relay-test-"));
-  let transcript = "first";
+  let transcript = firstText;
   let sttCount = 0;
   let slowSynthesis = false;
   let slowFinished = false;
@@ -79,7 +82,8 @@ for (const withTts of [false, true]) test(`relay isolates STT, cancellation and 
   chmodSync(wrapper, 0o700);
   const statePath = join(directory, "upstream.json");
   writeFileSync(statePath, JSON.stringify({ stackchan: { url: `ws://127.0.0.1:${upstream.port}`, token: "cloud-fixture", version: 1 } }));
-  const relay = Bun.spawn([process.execPath, "server.ts"], {
+  const preload = mode === "open-jtalk" ? ["--preload", join(import.meta.dir, "mock-open-jtalk.ts")] : [];
+  const relay = Bun.spawn([process.execPath, ...preload, "server.ts"], {
     cwd: join(import.meta.dir, ".."), stdout: "ignore", stderr: "pipe",
     env: { ...process.env, STACKCHAN_AGENT_TRANSPORT: "codex", STACKCHAN_CHANNEL_HOST: "127.0.0.1",
       STACKCHAN_CHANNEL_PORT: String(httpPort), STACKCHAN_PUBLIC_HOST: "127.0.0.1",
@@ -89,7 +93,7 @@ for (const withTts of [false, true]) test(`relay isolates STT, cancellation and 
       STACKCHAN_RELAY_STATE_PATH: statePath, STACKCHAN_CODEX_STATE_DIR: join(directory, "conversation"),
       STACKCHAN_CODEX_BIN: wrapper, STACKCHAN_IRODORI_TTS_ENABLED: withTts ? "1" : "0",
       STACKCHAN_IRODORI_TTS_URL: `http://127.0.0.1:${tts.port}/synthesis`,
-      STACKCHAN_IRODORI_TTS_PROVIDER: "stackchan-api", STACKCHAN_IRODORI_TTS_AUDIO_TRANSPORT: "websocket",
+      STACKCHAN_IRODORI_TTS_PROVIDER: provider, STACKCHAN_IRODORI_TTS_AUDIO_TRANSPORT: "websocket",
       STACKCHAN_AUDIO_MQTT_FALLBACK: "0", STACKCHAN_FAST_PROVISIONAL_MQTT_FALLBACK: "0",
       STACKCHAN_REPLY_TIMEOUT_MS: "1500", STACKCHAN_FAST_PROVISIONAL_REPLY: "0",
       STACKCHAN_LOG_CONTENT: "0" },
@@ -155,15 +159,21 @@ for (const withTts of [false, true]) test(`relay isolates STT, cancellation and 
     await until(() => messages.some((m) => m.type === "hello"));
     device.send(JSON.stringify({ type: "listen", state: "start" }));
     device.send(JSON.stringify({ type: "listen", state: "stop" }));
-    await until(() => messages.some((m) => isReply(m) && m.text === "first"));
+    await until(() => messages.some((m) => isReply(m) && m.text === firstText));
+    if (mode === "open-jtalk") {
+      await until(() => messages.some((m) => m.type === "audio.stop"));
+      // The device closes its audio socket at stop: one reply must use one stream.
+      expect(messages.filter((m) => m.type === "audio.start").map((m) => m.text)).toEqual([firstText]);
+      expect(messages.filter((m) => m.type === "audio.stop")).toHaveLength(1);
+    }
     const health = z.object({ audio: z.object({ provider: z.string(),
       last: z.record(z.string(), z.unknown()).optional() }).passthrough() }).passthrough()
       .parse(await (await fetch(`${url}/health`, { headers: { Authorization: `Bearer ${adminToken}` } })).json());
-    expect(health.audio.provider).toBe("stackchan-api");
+    expect(health.audio.provider).toBe(provider);
     expect(health.audio.last ?? {}).not.toHaveProperty("text");
     expect(JSON.stringify(health)).not.toContain(deviceToken);
     expect(JSON.stringify(health)).not.toContain(adminToken);
-    await client.publishAsync("nukoevi/input/text", JSON.stringify({ id: "different-device-id", type: "input.text", source: "stackchan", text: "first" }), { qos: 1 });
+    await client.publishAsync("nukoevi/input/text", JSON.stringify({ id: "different-device-id", type: "input.text", source: "stackchan", text: firstText }), { qos: 1 });
     // Device role must not be able to forge the relay's assistant output.
     client.publish("nukoevi/output/text", JSON.stringify({ text: "forged" }), { qos: 0 });
     await Bun.sleep(50);
@@ -185,8 +195,8 @@ for (const withTts of [false, true]) test(`relay isolates STT, cancellation and 
     await Bun.sleep(1700); // beyond A's timeout and all delayed closes
     expect(calls().filter((c) => c.method === "turn/start")).toHaveLength(3);
     expect(calls().filter((c) => c.method === "turn/interrupt")).toHaveLength(1);
-    expect(messages.filter(isReply).map((m) => m.text)).toEqual(["first", "B"]);
-    expect(messages.filter((m) => m.type === "stt").map((m) => m.text)).toEqual(["first", "hang", "B"]);
+    expect(messages.filter(isReply).map((m) => m.text)).toEqual([firstText, "B"]);
+    expect(messages.filter((m) => m.type === "stt").map((m) => m.text)).toEqual([firstText, "hang", "B"]);
     expect(sttCount).toBe(3);
     expect(device.readyState).toBe(WebSocket.OPEN);
     expect(messages.some((m) => (m.payload as { method?: string } | undefined)?.method === "tools/call")).toBe(false);
@@ -199,7 +209,7 @@ for (const withTts of [false, true]) test(`relay isolates STT, cancellation and 
       device.send(JSON.stringify({ type: "listen", state: "start" }));
       device.send(JSON.stringify({ type: "listen", state: "stop" }));
       await until(() => messages.some((m) => isReply(m) && m.text === "C"));
-      expect(messages.filter(isReply).map((m) => m.text)).toEqual(["first", "B", "C"]);
+      expect(messages.filter(isReply).map((m) => m.text)).toEqual([firstText, "B", "C"]);
       expect(slowFinished).toBe(false);
       expect(otherAudioMessages).toBe(0);
     }
