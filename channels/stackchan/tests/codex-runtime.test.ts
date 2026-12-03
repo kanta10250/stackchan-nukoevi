@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createServer } from "node:net";
 import mqtt from "mqtt";
+import { z } from "zod";
 
 async function freePort() {
   const server = createServer();
@@ -130,7 +131,7 @@ for (const withTts of [false, true]) test(`relay isolates STT, cancellation and 
     });
     if (withTts) {
       audio = new WebSocket(`ws://127.0.0.1:${httpPort}/audio`, { headers: {
-        Authorization: `Bearer ${deviceToken}`, "Device-Id": "44:1b:f6:e2:83:d8",
+        Authorization: `Bearer ${deviceToken}`, "Device-Id": "441BF6E283D8",
       } });
       audio.addEventListener("message", (event) => {
         if (typeof event.data === "string") messages.push(JSON.parse(event.data));
@@ -155,6 +156,13 @@ for (const withTts of [false, true]) test(`relay isolates STT, cancellation and 
     device.send(JSON.stringify({ type: "listen", state: "start" }));
     device.send(JSON.stringify({ type: "listen", state: "stop" }));
     await until(() => messages.some((m) => isReply(m) && m.text === "first"));
+    const health = z.object({ audio: z.object({ provider: z.string(),
+      last: z.record(z.string(), z.unknown()).optional() }).passthrough() }).passthrough()
+      .parse(await (await fetch(`${url}/health`, { headers: { Authorization: `Bearer ${adminToken}` } })).json());
+    expect(health.audio.provider).toBe("stackchan-api");
+    expect(health.audio.last ?? {}).not.toHaveProperty("text");
+    expect(JSON.stringify(health)).not.toContain(deviceToken);
+    expect(JSON.stringify(health)).not.toContain(adminToken);
     await client.publishAsync("nukoevi/input/text", JSON.stringify({ id: "different-device-id", type: "input.text", source: "stackchan", text: "first" }), { qos: 1 });
     // Device role must not be able to forge the relay's assistant output.
     client.publish("nukoevi/output/text", JSON.stringify({ text: "forged" }), { qos: 0 });
