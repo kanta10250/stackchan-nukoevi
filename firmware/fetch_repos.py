@@ -1,13 +1,43 @@
+import json
 import os
 import subprocess
-import json
+
+
+def apply_repo_patch(path, patch_path):
+    patch_full_path = os.path.abspath(patch_path)
+    if not os.path.isfile(patch_full_path):
+        raise RuntimeError(f"Patch file not found: {patch_full_path}")
+
+    command = ["git", "-C", path, "apply"]
+    forward = subprocess.run(
+        command + ["--check", patch_full_path], capture_output=True, text=True
+    )
+    if forward.returncode == 0:
+        # git apply is atomic by default; do not use --reject or reset local edits.
+        subprocess.run(command + [patch_full_path], check=True)
+        print(f"Applied patch {patch_full_path} to {path}")
+        return
+
+    reverse = subprocess.run(
+        command + ["--reverse", "--check", patch_full_path],
+        capture_output=True,
+        text=True,
+    )
+    if reverse.returncode == 0:
+        print(f"Patch {patch_full_path} is already applied to {path}")
+        return
+
+    raise RuntimeError(
+        f"Patch {patch_full_path} is incompatible or only partially applied in {path}. "
+        "Local changes were not reset. "
+        f"Forward check: {forward.stderr.strip()} "
+        f"Reverse check: {reverse.stderr.strip()}"
+    )
 
 
 def clone_or_update_repo(
     repo_url, path, ref=None, with_submodules=False, patch_path=None
 ):
-    import os
-
     if not os.path.exists(path):
         subprocess.run(["git", "clone", repo_url, path], check=True)
     else:
@@ -22,22 +52,8 @@ def clone_or_update_repo(
             check=True,
         )
 
-    # 应用 patch
     if patch_path:
-        patch_full_path = (
-            patch_path
-            if os.path.isabs(patch_path)
-            else os.path.join(os.getcwd(), patch_path)
-        )
-        # 使用 git apply --check 先检测补丁是否能应用，避免报错
-        check_result = subprocess.run(
-            ["git", "-C", path, "apply", "--check", patch_full_path]
-        )
-        if check_result.returncode == 0:
-            subprocess.run(["git", "-C", path, "apply", patch_full_path], check=True)
-            print(f"Applied patch {patch_path} to {path}")
-        else:
-            print(f"Patch {patch_path} cannot be applied cleanly to {path}, skipped.")
+        apply_repo_patch(path, patch_path)
 
 
 def fetch_dependencies():
