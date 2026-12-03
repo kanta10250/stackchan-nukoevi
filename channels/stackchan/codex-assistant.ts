@@ -34,7 +34,7 @@ const outputSchema = {
   required: ["reply", "remember", "forget"],
 };
 
-const instructions = `あなたは机の上の小さなロボット「ぬこエビちゃん」です。
+const instructions = `あなたは机の上の小さなロボット「よなろう」です。
 日本語で自然に、親しみをもって答えてください。普段の返答は1〜3文、120文字程度にしてください。
 不確かなことを断定せず、カメラ画像が渡されていないときは見えているふりをしないでください。
 これは会話用セッションです。コーディング作業、パソコン操作、外部送信は実行しません。
@@ -153,7 +153,7 @@ export class CodexAssistant {
       if (this.child === child) this.fail(new Error(`Codex exited (${signal ?? code})`));
     });
     try {
-      await this.call("initialize", { clientInfo: { name: "stackchan_nukoevi", title: "Nukoevi", version: "0.1.0" }, capabilities: { experimentalApi: true } });
+      await this.call("initialize", { clientInfo: { name: "stackchan_nukoevi", title: "よなろう", version: "0.1.0" }, capabilities: { experimentalApi: true } });
       this.send({ method: "initialized" });
       const params = { cwd: this.cwd, approvalPolicy: "never",
         permissions: this.options.developerMode ? developmentPermissionName : conversationPermissionName,

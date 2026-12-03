@@ -12,7 +12,7 @@ config NUKOEVI_LLM_MODEL
 
 config NUKOEVI_LLM_SYSTEM_PROMPT
     string "Nukoevi system prompt"
-    default "あなたはぬこエビちゃんです。日本語で、短く、かわいく返事してください。"
+    default "あなたはよなろうです。日本語で、短く、かわいく返事してください。"
 
 config NUKOEVI_EVI_BRIDGE_ENDPOINT
     string "Nukoevi evictl bridge URL"
