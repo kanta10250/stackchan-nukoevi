@@ -292,6 +292,8 @@ public:
     /* --------------------------------- Network -------------------------------- */
     void startNetwork(std::function<void(std::string_view)> onLog);
     WifiStatus getWifiStatus();
+    std::string getWifiSsid();
+    std::string getWifiIpAddress();
     void startSntp();
     bool requestLocalLlmChat(std::string_view prompt, std::string& response, std::function<void(std::string_view)> onLog);
 
