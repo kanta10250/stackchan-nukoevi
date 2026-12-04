@@ -138,3 +138,13 @@ WifiStatus Hal::getWifiStatus()
     }
     return WifiStatus::Low;
 }
+
+std::string Hal::getWifiSsid()
+{
+    return WifiManager::GetInstance().GetSsid();
+}
+
+std::string Hal::getWifiIpAddress()
+{
+    return WifiManager::GetInstance().GetIpAddress();
+}
