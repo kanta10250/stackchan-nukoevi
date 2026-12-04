@@ -56,6 +56,7 @@ export type CodexAssistantOptions = {
   workspaceDir?: string;
   developerMode?: boolean;
   readOnlyRoots?: string[];
+  privateRoots?: string[];
   interruptTimeoutMs?: number;
 };
 
@@ -185,10 +186,16 @@ JSONのreplyに日本語で変更内容・検証結果・制約を簡潔に記�
     args.push("-c", 'web_search="disabled"');
     args.push("-c", 'shell_environment_policy.inherit="core"');
     args.push("-c", 'shell_environment_policy.include_only=["PATH","HOME","TMPDIR","LANG"]');
-    args.push("-c", `shell_environment_policy.set=${toToml({ PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: this.cwd, TMPDIR: privateDirectory(join(this.cwd, ".tmp")) })}`);
+    const temporary = privateDirectory(join(this.cwd, ".tmp"));
+    const environment: Record<string, string> = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: this.cwd, TMPDIR: temporary };
+    if (this.options.developerMode) Object.assign(environment, {
+      BUN_RUNTIME_TRANSPILER_CACHE_PATH: join(temporary, "transpiler"), BUN_INSTALL: join(temporary, "bun"),
+      BUN_INSTALL_CACHE_DIR: join(temporary, "install-cache"), XDG_CACHE_HOME: join(temporary, "cache"),
+    });
+    args.push("-c", `shell_environment_policy.set=${toToml(environment)}`);
     if (this.options.developerMode) {
       args.push("--enable", "shell_tool");
-      args.push("-c", `permissions.${developmentPermissionName}.filesystem=${toToml(developmentFilesystem(this.options.readOnlyRoots))}`,
+      args.push("-c", `permissions.${developmentPermissionName}.filesystem=${toToml(developmentFilesystem(this.options.readOnlyRoots, this.options.privateRoots))}`,
         "-c", `permissions.${developmentPermissionName}.network.enabled=false`);
     } else {
       args.push("-c", `permissions.${conversationPermissionName}.filesystem=${toToml(conversationFilesystem(privateDirectory(join(this.options.stateDir, "camera"))))}`,

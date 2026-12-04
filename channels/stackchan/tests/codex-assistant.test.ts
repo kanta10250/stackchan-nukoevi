@@ -19,6 +19,26 @@ afterEach(() => {
 });
 
 describe("Codex companion", () => {
+  test("development uses a separate workspace, permission profile and history", async () => {
+    const conversation = create();
+    await conversation.assistant.reply("remember-test 覚えて");
+    const directory = mkdtempSync(join(tmpdir(), "yonaro-developer-test-"));
+    directories.push(directory);
+    const requests = join(directory, "requests.jsonl");
+    const developer = new CodexAssistant({ stateDir: join(directory, "state"), workspaceDir: directory,
+      developerMode: true, command: [process.execPath, join(import.meta.dir, "fake-codex-server.ts"),
+        requests, "stackchan_development"] });
+    instances.push(developer);
+    expect(await developer.reply("recall-test")).toBe("不明");
+    await expect(developer.reply("remember-test 覚えて")).rejects.toThrow("explicit user request");
+    const start = readFileSync(requests, "utf8").trim().split("\n").map((line) => JSON.parse(line))
+      .find((call) => call.method === "thread/start");
+    expect(start.params).toMatchObject({ cwd: directory, permissions: "stackchan_development", approvalPolicy: "never" });
+    expect(developer.status().memoryCount).toBe(0);
+    expect(conversation.assistant.status().memoryCount).toBe(1);
+    expect(JSON.parse(readFileSync(join(directory, "state/conversation.json"), "utf8")).threadId)
+      .toBe("test-development-thread");
+  });
   for (const prompt of ["hang", "late-interrupt-ack"]) test(`interrupt waits for ACK and completion (${prompt})`, async () => {
     const { assistant } = create();
     const abort = new AbortController();

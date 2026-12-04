@@ -5,9 +5,9 @@ export function childEnvironment(): NodeJS.ProcessEnv {
     .filter((key) => process.env[key] !== undefined).map((key) => [key, process.env[key]]));
 }
 
-export function runCommand(command: string[], options: { cwd?: string; timeoutMs?: number; input?: string; maxBytes?: number; signal?: AbortSignal } = {}) {
+export function runCommand(command: string[], options: { cwd?: string; timeoutMs?: number; input?: string; maxBytes?: number; signal?: AbortSignal; env?: NodeJS.ProcessEnv } = {}) {
   return new Promise<string>((resolve, reject) => {
-    const child = spawn(command[0], command.slice(1), { cwd: options.cwd, env: childEnvironment(), stdio: "pipe", detached: true });
+    const child = spawn(command[0], command.slice(1), { cwd: options.cwd, env: options.env ?? childEnvironment(), stdio: "pipe", detached: true });
     let stdout = "", bytes = 0, failed = false;
     const stop = (error: Error) => {
       if (failed) return;
