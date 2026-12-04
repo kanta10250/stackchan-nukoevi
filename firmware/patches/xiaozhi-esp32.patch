@@ -2,6 +2,24 @@ diff --git a/main/application.cc b/main/application.cc
 index d69d43d..2bd9f8a 100644
 --- a/main/application.cc
 +++ b/main/application.cc
+@@ -541,7 +541,7 @@ void Application::InitializeProtocol() {
+             } else if (strcmp(state->valuestring, "sentence_start") == 0) {
+                 auto text = cJSON_GetObjectItem(root, "text");
+                 if (cJSON_IsString(text)) {
+-                    ESP_LOGI(TAG, "<< %s", text->valuestring);
++                    ESP_LOGI(TAG, "<< [text omitted]");
+                     Schedule([display, message = std::string(text->valuestring)]() {
+                         display->SetChatMessage("assistant", message.c_str());
+                     });
+@@ -550,7 +550,7 @@ void Application::InitializeProtocol() {
+         } else if (strcmp(type->valuestring, "stt") == 0) {
+             auto text = cJSON_GetObjectItem(root, "text");
+             if (cJSON_IsString(text)) {
+-                ESP_LOGI(TAG, ">> %s", text->valuestring);
++                ESP_LOGI(TAG, ">> [text omitted]");
+                 Schedule([display, message = std::string(text->valuestring)]() {
+                     display->SetChatMessage("user", message.c_str());
+                 });
 @@ -610,33 +610,10 @@ void Application::InitializeProtocol() {
  }
 
@@ -297,3 +315,38 @@ index bcc0dc5..d820589 100644
 
      return http;
  }
+diff --git a/main/protocols/mqtt_protocol.cc b/main/protocols/mqtt_protocol.cc
+index 94d9d12..1849dc0 100644
+--- a/main/protocols/mqtt_protocol.cc
++++ b/main/protocols/mqtt_protocol.cc
+@@ -100,7 +100,7 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
+     mqtt_->OnMessage([this](const std::string& topic, const std::string& payload) {
+         cJSON* root = cJSON_Parse(payload.c_str());
+         if (root == nullptr) {
+-            ESP_LOGE(TAG, "Failed to parse json message %s", payload.c_str());
++            ESP_LOGE(TAG, "Failed to parse json message");
+             return;
+         }
+         cJSON* type = cJSON_GetObjectItem(root, "type");
+@@ -156,7 +156,7 @@ bool MqttProtocol::SendText(const std::string& text) {
+         return false;
+     }
+     if (!mqtt_->Publish(publish_topic_, text)) {
+-        ESP_LOGE(TAG, "Failed to publish message: %s", text.c_str());
++        ESP_LOGE(TAG, "Failed to publish message");
+         SetError(Lang::Strings::SERVER_ERROR);
+         return false;
+     }
+diff --git a/main/protocols/websocket_protocol.cc b/main/protocols/websocket_protocol.cc
+index f0cc034..40cbab4 100644
+--- a/main/protocols/websocket_protocol.cc
++++ b/main/protocols/websocket_protocol.cc
+@@ -63,7 +63,7 @@ bool WebsocketProtocol::SendText(const std::string& text) {
+     }
+
+     if (!websocket_->Send(text)) {
+-        ESP_LOGE(TAG, "Failed to send text: %s", text.c_str());
++        ESP_LOGE(TAG, "Failed to send text");
+         SetError(Lang::Strings::SERVER_ERROR);
+         return false;
+     }

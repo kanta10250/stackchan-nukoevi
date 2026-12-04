@@ -97,7 +97,7 @@ bool Hal::requestLocalLlmChat(std::string_view prompt, std::string& response, st
     }
 
     if (!http->Open("POST", CONFIG_NUKOEVI_LLM_ENDPOINT)) {
-        mclog::tagError(_tag, "failed to open local llm request: {}", CONFIG_NUKOEVI_LLM_ENDPOINT);
+        mclog::tagError(_tag, "failed to open local llm request");
         if (onLog) {
             onLog("LLM connect failed");
         }
@@ -107,7 +107,7 @@ bool Hal::requestLocalLlmChat(std::string_view prompt, std::string& response, st
     int status_code = http->GetStatusCode();
     std::string body = http->ReadAll();
     if (status_code < 200 || status_code >= 300) {
-        mclog::tagError(_tag, "local llm http failed: status={}, body={}", status_code, body);
+        mclog::tagError(_tag, "local llm http failed: status={}", status_code);
         if (onLog) {
             onLog("LLM HTTP failed");
         }
@@ -115,7 +115,7 @@ bool Hal::requestLocalLlmChat(std::string_view prompt, std::string& response, st
     }
 
     if (!parse_chat_response(body, response)) {
-        mclog::tagError(_tag, "failed to parse local llm response: {}", body);
+        mclog::tagError(_tag, "failed to parse local llm response");
         if (onLog) {
             onLog("LLM response failed");
         }
