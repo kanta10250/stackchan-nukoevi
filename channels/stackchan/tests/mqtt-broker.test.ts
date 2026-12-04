@@ -9,10 +9,12 @@ test("embedded broker requires credentials, enforces subscriptions and releases 
   let client: Awaited<ReturnType<typeof mqtt.connectAsync>> | undefined;
   try {
     await expect(mqtt.connectAsync(url, { reconnectPeriod: 0, connectTimeout: 1000 })).rejects.toThrow();
-    client = await mqtt.connectAsync(url, { username: "stackchan-device", password: "d".repeat(43), reconnectPeriod: 0, connectTimeout: 1000 });
+    client = await mqtt.connectAsync(url, { username: "stackchan-device", password: "d".repeat(43),
+      clientId: "nukoevi-stackchan-44:1B:F6:E2:83:D8", reconnectPeriod: 0, connectTimeout: 1000 });
     const grants = await client.subscribeAsync("nukoevi/output/text");
     expect(grants[0].qos).not.toBe(128);
     expect(broker.status().brokerClients).toContain(client.options.clientId!);
+    expect(broker.deviceIds()).toEqual(["441bf6e283d8"]);
     await expect(client.subscribeAsync("nukoevi/#")).rejects.toThrow();
   } finally {
     await client?.endAsync(true);

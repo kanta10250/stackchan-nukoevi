@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { createServer } from "node:net";
 import mqtt from "mqtt";
 import { z } from "zod";
+import { DevelopmentJobs } from "../development-jobs";
+import { createDevelopmentHandler } from "../development-http";
 
 async function freePort() {
   const server = createServer();
@@ -83,6 +85,20 @@ for (const mode of ["off", "stackchan-api", "open-jtalk"] as const) test(`relay 
   const statePath = join(directory, "upstream.json");
   writeFileSync(statePath, JSON.stringify({ stackchan: { url: `ws://127.0.0.1:${upstream.port}`, token: "cloud-fixture", version: 1 } }));
   const preload = mode === "open-jtalk" ? ["--preload", join(import.meta.dir, "mock-open-jtalk.ts")] : [];
+  let developmentCalls = 0, developmentAborted = false;
+  let finishDevelopment: (() => void) | undefined;
+  const developmentToken = "e".repeat(48);
+  const developmentJobs = mode === "off" ? new DevelopmentJobs(join(directory, "development"), async (_job, signal) => {
+    developmentCalls++;
+    signal.addEventListener("abort", () => { developmentAborted = true; }, { once: true });
+    await new Promise<void>((resolve) => { finishDevelopment = resolve; });
+    return { summary: "application created on the Pi fixture" };
+  }) : undefined;
+  const developmentHandler = developmentJobs ? createDevelopmentHandler({
+    jobs: developmentJobs, token: developmentToken, projectIds: ["web-app"], ready: async () => true,
+  }) : undefined;
+  const developmentServer = developmentHandler ? Bun.serve({ hostname: "127.0.0.1", port: 0,
+    fetch: (request) => developmentHandler(request, "127.0.0.1") }) : undefined;
   const relay = Bun.spawn([process.execPath, ...preload, "server.ts"], {
     cwd: join(import.meta.dir, ".."), stdout: "ignore", stderr: "pipe",
     env: { ...process.env, STACKCHAN_AGENT_TRANSPORT: "codex", STACKCHAN_CHANNEL_HOST: "127.0.0.1",
@@ -96,10 +112,14 @@ for (const mode of ["off", "stackchan-api", "open-jtalk"] as const) test(`relay 
       STACKCHAN_IRODORI_TTS_PROVIDER: provider, STACKCHAN_IRODORI_TTS_AUDIO_TRANSPORT: "websocket",
       STACKCHAN_AUDIO_MQTT_FALLBACK: "0", STACKCHAN_FAST_PROVISIONAL_MQTT_FALLBACK: "0",
       STACKCHAN_REPLY_TIMEOUT_MS: "1500", STACKCHAN_FAST_PROVISIONAL_REPLY: "0",
-      STACKCHAN_LOG_CONTENT: "0" },
+      STACKCHAN_LOG_CONTENT: "0",
+      STACKCHAN_DEVELOPMENT_URL: developmentServer ? "http://127.0.0.1:" + developmentServer.port : "",
+      STACKCHAN_DEVELOPMENT_TOKEN: developmentServer ? developmentToken : "",
+      STACKCHAN_DEVELOPMENT_PROJECT: "web-app" },
   });
   const stderr = new Response(relay.stderr).text();
   const messages: Record<string, unknown>[] = [];
+  const mqttReplies: Record<string, unknown>[] = [];
   let device: WebSocket | undefined;
   let audio: WebSocket | undefined;
   let otherAudio: WebSocket | undefined;
@@ -153,8 +173,13 @@ for (const mode of ["off", "stackchan-api", "open-jtalk"] as const) test(`relay 
         otherAudio!.addEventListener("error", () => reject(new Error("Other audio connect failed")), { once: true });
       });
     }
-    client = mqtt.connect(`mqtt://127.0.0.1:${mqttPort}`, { username: "stackchan-device", password: deviceToken, reconnectPeriod: 0 });
+    client = mqtt.connect(`mqtt://127.0.0.1:${mqttPort}`, { username: "stackchan-device", password: deviceToken,
+      clientId: "nukoevi-stackchan-441BF6E283D8", reconnectPeriod: 0 });
     await new Promise<void>((resolve, reject) => { client!.once("connect", () => resolve()); client!.once("error", reject); });
+    if (developmentJobs) {
+      client.on("message", (_topic, payload) => mqttReplies.push(JSON.parse(payload.toString())));
+      await client.subscribeAsync("nukoevi/output/text");
+    }
     device.send(JSON.stringify({ type: "hello" }));
     await until(() => messages.some((m) => m.type === "hello"));
     device.send(JSON.stringify({ type: "listen", state: "start" }));
@@ -174,8 +199,6 @@ for (const mode of ["off", "stackchan-api", "open-jtalk"] as const) test(`relay 
     expect(JSON.stringify(health)).not.toContain(deviceToken);
     expect(JSON.stringify(health)).not.toContain(adminToken);
     await client.publishAsync("nukoevi/input/text", JSON.stringify({ id: "different-device-id", type: "input.text", source: "stackchan", text: firstText }), { qos: 1 });
-    // Device role must not be able to forge the relay's assistant output.
-    client.publish("nukoevi/output/text", JSON.stringify({ text: "forged" }), { qos: 0 });
     await Bun.sleep(50);
     expect(calls().filter((c) => c.method === "turn/start")).toHaveLength(1);
     // Cancel A while the speech upstream is still connecting. Its rejected send
@@ -213,12 +236,67 @@ for (const mode of ["off", "stackchan-api", "open-jtalk"] as const) test(`relay 
       expect(slowFinished).toBe(false);
       expect(otherAudioMessages).toBe(0);
     }
+    if (developmentJobs) {
+      const control = (action: string, extra: Record<string, string> = {}) => fetch(url + "/device/development", {
+        method: "POST", headers: { Authorization: "Bearer " + deviceToken,
+          "Device-Id": "44:1b:f6:e2:83:d8", "Content-Type": "application/json", ...extra },
+        body: JSON.stringify({ action }),
+      });
+      expect((await control("arm", { Origin: "https://preview.example.ts.net" })).status).toBe(401);
+      expect((await control("arm", { Authorization: "Bearer " + adminToken })).status).toBe(401);
+      expect((await control("arm")).status).toBe(200);
+      const before = calls().filter((call) => call.method === "turn/start").length;
+      const voice = async (text: string, expected: string) => {
+        const offset = messages.length;
+        transcript = text;
+        device!.send(JSON.stringify({ type: "listen", state: "start" }));
+        device!.send(JSON.stringify({ type: "listen", state: "stop" }));
+        await until(() => messages.slice(offset).some((message) => isReply(message) && String(message.text).includes(expected)));
+      };
+      await voice("ラズパイでアプリを作って", "受け付けた");
+      expect(developmentCalls).toBe(1);
+      expect(calls().filter((call) => call.method === "turn/start")).toHaveLength(before);
+      await client.publishAsync("nukoevi/input/text", JSON.stringify({
+        id: "legacy-another-id", type: "input.text", source: "stackchan", text: transcript,
+      }));
+      await voice("開発状況を教えて", "開発を進めて");
+      await voice("普段の会話", "普段の会話");
+      expect(calls().filter((call) => call.method === "turn/start")).toHaveLength(before + 1);
+      expect(developmentJobs.busy()).toBe(true);
+      expect(developmentAborted).toBe(false);
+      expect(developmentCalls).toBe(1);
+      expect((await control("cancel")).status).toBe(200);
+      expect(developmentAborted).toBe(true);
+      const beforeCompletion = messages.length;
+      device.send(JSON.stringify({ type: "listen", state: "start" }));
+      await Bun.sleep(50);
+      finishDevelopment?.();
+      await until(() => !developmentJobs.busy());
+      expect(developmentJobs.latest("441bf6e283d8")?.state).toBe("cancelled");
+      await Bun.sleep(2200); // completion polling must not steal a turn awaiting STT
+      expect(messages.slice(beforeCompletion).some((message) => isReply(message))).toBe(false);
+      await voice("続きの会話", "続きの会話");
+      // Idle devices keep MQTT connected after closing the speech socket.
+      device.close();
+      await until(() => device!.readyState === WebSocket.CLOSED);
+      await until(() => mqttReplies.some((reply) => String(reply.text).includes("開発を停止した")));
+      expect(mqttReplies.filter((reply) => String(reply.text).includes("開発を停止した"))).toHaveLength(1);
+    }
+    // The broker disconnects a device that forges assistant output. Keep this
+    // after the legitimate legacy-input checks on the same connection.
+    client.publish("nukoevi/output/text", JSON.stringify({ text: "forged" }), { qos: 0 });
+    await Bun.sleep(50);
+    expect(messages.some((message) => message.text === "forged")).toBe(false);
+    expect(mqttReplies.some((message) => message.text === "forged")).toBe(false);
   } finally {
     device?.close(); audio?.close(); otherAudio?.close(); client?.end(true);
     relay.kill("SIGTERM");
     await relay.exited;
     releaseSlow?.();
     releaseUpgrade?.();
+    finishDevelopment?.();
+    await developmentJobs?.close();
+    await developmentServer?.stop(true);
     upstream.stop(true); tts.stop(true);
     const diagnostics = await stderr;
     rmSync(directory, { recursive: true, force: true });

@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
 
+const deviceKey = (value: string) => /^(?:[0-9a-f]{12}|(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2})$/i.test(value)
+  ? value.replace(/[:-]/g, "").toLowerCase() : value;
+
 export type TurnToken = Readonly<{
   requestId: string;
   deviceId: string;
@@ -29,18 +32,19 @@ export class TurnCoordinator {
   begin(identity: Omit<TurnToken, "requestId" | "generation">): TurnToken {
     this.cancelDevice(identity.deviceId);
     const token = Object.freeze({ ...identity, requestId: `turn-${randomUUID()}`, generation: ++this.generation });
-    this.devices.set(token.deviceId, { token, controller: new AbortController(), outputController: new AbortController(), dispatched: false, settled: false, delayed: new Set() });
+    this.devices.set(deviceKey(token.deviceId), { token, controller: new AbortController(), outputController: new AbortController(), dispatched: false, settled: false, delayed: new Set() });
     return token;
   }
 
-  current(token: TurnToken) { return this.devices.get(token.deviceId)?.token === token; }
+  current(token: TurnToken) { return this.devices.get(deviceKey(token.deviceId))?.token === token; }
+  pending(deviceId: string) { return this.devices.get(deviceKey(deviceId))?.settled === false; }
   find(requestId: string) {
     return Array.from(this.devices.values()).find((entry) => entry.token.requestId === requestId)?.token;
   }
 
   run(token: TurnToken, timeoutMs: number,
     work: (signal: AbortSignal) => Promise<{ text: string; speechHandled: boolean }>): Promise<AssistantOutcome> {
-    const entry = this.devices.get(token.deviceId);
+    const entry = this.devices.get(deviceKey(token.deviceId));
     if (!entry || entry.token !== token || entry.dispatched)
       return Promise.resolve({ kind: "cancelled", token });
     entry.dispatched = true;
@@ -62,9 +66,9 @@ export class TurnCoordinator {
   }
 
   cancelDevice(deviceId: string) {
-    const entry = this.devices.get(deviceId);
+    const entry = this.devices.get(deviceKey(deviceId));
     if (!entry) return;
-    this.devices.delete(deviceId);
+    this.devices.delete(deviceKey(deviceId));
     for (const timer of entry.delayed) clearTimeout(timer);
     this.settle(entry, { kind: "cancelled", token: entry.token });
     entry.controller.abort();
@@ -80,7 +84,7 @@ export class TurnCoordinator {
   close() { for (const device of this.devices.keys()) this.cancelDevice(device); }
 
   async wait<T>(token: TurnToken, promise: Promise<T>): Promise<T> {
-    const entry = this.devices.get(token.deviceId);
+    const entry = this.devices.get(deviceKey(token.deviceId));
     return new Promise<T>((resolve, reject) => {
       const signal = entry?.token === token ? entry.outputController.signal : undefined;
       const cancel = () => reject(new Error("Turn cancelled"));
@@ -91,7 +95,7 @@ export class TurnCoordinator {
   }
 
   schedule(token: TurnToken, callback: () => void, delayMs: number) {
-    const entry = this.devices.get(token.deviceId);
+    const entry = this.devices.get(deviceKey(token.deviceId));
     if (!entry || entry.token !== token) return;
     const timer = setTimeout(() => {
       entry.delayed.delete(timer);
