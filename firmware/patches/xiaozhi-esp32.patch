@@ -1,10 +1,28 @@
 diff --git a/main/application.cc b/main/application.cc
-index d69d43d..3b6f07e 100644
+index d69d43d..2bd9f8a 100644
 --- a/main/application.cc
 +++ b/main/application.cc
-@@ -610,33 +610,36 @@ void Application::InitializeProtocol() {
+@@ -541,7 +541,7 @@ void Application::InitializeProtocol() {
+             } else if (strcmp(state->valuestring, "sentence_start") == 0) {
+                 auto text = cJSON_GetObjectItem(root, "text");
+                 if (cJSON_IsString(text)) {
+-                    ESP_LOGI(TAG, "<< %s", text->valuestring);
++                    ESP_LOGI(TAG, "<< [text omitted]");
+                     Schedule([display, message = std::string(text->valuestring)]() {
+                         display->SetChatMessage("assistant", message.c_str());
+                     });
+@@ -550,7 +550,7 @@ void Application::InitializeProtocol() {
+         } else if (strcmp(type->valuestring, "stt") == 0) {
+             auto text = cJSON_GetObjectItem(root, "text");
+             if (cJSON_IsString(text)) {
+-                ESP_LOGI(TAG, ">> %s", text->valuestring);
++                ESP_LOGI(TAG, ">> [text omitted]");
+                 Schedule([display, message = std::string(text->valuestring)]() {
+                     display->SetChatMessage("user", message.c_str());
+                 });
+@@ -610,33 +610,10 @@ void Application::InitializeProtocol() {
  }
- 
+
  void Application::ShowActivationCode(const std::string& code, const std::string& message) {
 -    struct digit_sound {
 -        char digit;
@@ -33,38 +51,12 @@ index d69d43d..3b6f07e 100644
 -            audio_service_.PlaySound(it->sound);
 -        }
 -    }
-+    // struct digit_sound {
-+    //     char digit;
-+    //     const std::string_view& sound;
-+    // };
-+    // static const std::array<digit_sound, 10> digit_sounds{{
-+    //     digit_sound{'0', Lang::Sounds::OGG_0},
-+    //     digit_sound{'1', Lang::Sounds::OGG_1}, 
-+    //     digit_sound{'2', Lang::Sounds::OGG_2},
-+    //     digit_sound{'3', Lang::Sounds::OGG_3},
-+    //     digit_sound{'4', Lang::Sounds::OGG_4},
-+    //     digit_sound{'5', Lang::Sounds::OGG_5},
-+    //     digit_sound{'6', Lang::Sounds::OGG_6},
-+    //     digit_sound{'7', Lang::Sounds::OGG_7},
-+    //     digit_sound{'8', Lang::Sounds::OGG_8},
-+    //     digit_sound{'9', Lang::Sounds::OGG_9}
-+    // }};
-+
-+    // // This sentence uses 9KB of SRAM, so we need to wait for it to finish
-+    // Alert(Lang::Strings::ACTIVATION, message.c_str(), "link", Lang::Sounds::OGG_ACTIVATION);
-+
-+    // for (const auto& digit : code) {
-+    //     auto it = std::find_if(digit_sounds.begin(), digit_sounds.end(),
-+    //         [digit](const digit_sound& ds) { return ds.digit == digit; });
-+    //     if (it != digit_sounds.end()) {
-+    //         audio_service_.PlaySound(it->sound);
-+    //     }
-+    // }
-+
++    // Keep activation separate from chat so the local UI can hold the current
++    // device code without broadcasting it as conversation text.
 +    auto display = Board::GetInstance().GetDisplay();
-+    display->SetChatMessage("system", "Please bind and set up in the mobile app.");
++    display->SetChatMessage("activation", code.c_str());
  }
- 
+
  void Application::Alert(const char* status, const char* message, const char* emotion, const std::string_view& sound) {
 diff --git a/main/boards/common/wifi_board.cc b/main/boards/common/wifi_board.cc
 index 377685b..f675ddd 100644
@@ -294,9 +286,12 @@ index 7bc917b..874b137 100644
  #endif // I2C_DEVICE_H
 
 diff --git a/main/ota.cc b/main/ota.cc
+index bcc0dc5..d820589 100644
 --- a/main/ota.cc
 +++ b/main/ota.cc
-@@ -46,6 +46,12 @@
+@@ -44,6 +44,12 @@ Ota::~Ota() {
+ }
+
  std::string Ota::GetCheckVersionUrl() {
 +    // An explicitly configured relay takes precedence over an older saved OTA URL.
 +    const std::string relay_origin = CONFIG_NUKOEVI_RELAY_BASE_URL;
@@ -307,19 +302,51 @@ diff --git a/main/ota.cc b/main/ota.cc
      Settings settings("wifi", false);
      std::string url = settings.GetString("ota_url");
      if (url.empty()) {
-         url = CONFIG_OTA_URL;
-     }
-@@ -67,6 +73,13 @@
+@@ -67,6 +73,12 @@ std::unique_ptr<Http> Ota::SetupHttp() {
      http->SetHeader("User-Agent", user_agent);
      http->SetHeader("Accept-Language", Lang::CODE);
      http->SetHeader("Content-Type", "application/json");
-+    // Send the device credential only to the explicitly configured local relay.
++    // Never send the local device credential to the cloud OTA service.
 +    const std::string relay_origin = CONFIG_NUKOEVI_RELAY_BASE_URL;
-+    const std::string relay_token = CONFIG_NUKOEVI_RELAY_TOKEN;
 +    if (!relay_origin.empty() && GetCheckVersionUrl().rfind(relay_origin + "/", 0) == 0 &&
-+        relay_token.size() >= 32) {
-+        http->SetHeader("Authorization", std::string("Bearer ") + relay_token);
++        std::strlen(CONFIG_NUKOEVI_RELAY_TOKEN) >= 32) {
++        http->SetHeader("Authorization", std::string("Bearer ") + CONFIG_NUKOEVI_RELAY_TOKEN);
 +    }
 
      return http;
  }
+diff --git a/main/protocols/mqtt_protocol.cc b/main/protocols/mqtt_protocol.cc
+index 94d9d12..1849dc0 100644
+--- a/main/protocols/mqtt_protocol.cc
++++ b/main/protocols/mqtt_protocol.cc
+@@ -100,7 +100,7 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
+     mqtt_->OnMessage([this](const std::string& topic, const std::string& payload) {
+         cJSON* root = cJSON_Parse(payload.c_str());
+         if (root == nullptr) {
+-            ESP_LOGE(TAG, "Failed to parse json message %s", payload.c_str());
++            ESP_LOGE(TAG, "Failed to parse json message");
+             return;
+         }
+         cJSON* type = cJSON_GetObjectItem(root, "type");
+@@ -156,7 +156,7 @@ bool MqttProtocol::SendText(const std::string& text) {
+         return false;
+     }
+     if (!mqtt_->Publish(publish_topic_, text)) {
+-        ESP_LOGE(TAG, "Failed to publish message: %s", text.c_str());
++        ESP_LOGE(TAG, "Failed to publish message");
+         SetError(Lang::Strings::SERVER_ERROR);
+         return false;
+     }
+diff --git a/main/protocols/websocket_protocol.cc b/main/protocols/websocket_protocol.cc
+index f0cc034..40cbab4 100644
+--- a/main/protocols/websocket_protocol.cc
++++ b/main/protocols/websocket_protocol.cc
+@@ -63,7 +63,7 @@ bool WebsocketProtocol::SendText(const std::string& text) {
+     }
+
+     if (!websocket_->Send(text)) {
+-        ESP_LOGE(TAG, "Failed to send text: %s", text.c_str());
++        ESP_LOGE(TAG, "Failed to send text");
+         SetError(Lang::Strings::SERVER_ERROR);
+         return false;
+     }

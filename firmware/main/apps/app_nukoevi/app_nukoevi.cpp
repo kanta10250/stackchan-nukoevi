@@ -2122,7 +2122,7 @@ static bool post_evictl_bridge_json(const ArduinoJson::JsonDocument& doc, std::s
     std::string body = http->ReadAll();
     http->Close();
     if (status_code < 200 || status_code >= 300) {
-        mclog::tagError("NUKOEVI", "evictl bridge http failed: status={}, body={}", status_code, body);
+        mclog::tagError("NUKOEVI", "evictl bridge http failed: status={}", status_code);
         return false;
     }
 
@@ -2445,7 +2445,7 @@ static void update_caption_text(const std::string& text)
     lv_obj_move_foreground(_caption_panel);
     _caption_visible    = true;
     _caption_updated_at = GetHAL().millis();
-    mclog::tagInfo("NUKOEVI", "caption updated: {}", caption_text);
+    mclog::tagInfo("NUKOEVI", "caption updated ({} bytes)", caption_text.size());
 }
 
 static void process_mqtt_output_messages()
