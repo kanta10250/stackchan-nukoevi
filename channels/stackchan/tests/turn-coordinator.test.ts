@@ -4,6 +4,19 @@ import { TurnCoordinator } from "../turn-coordinator";
 const identity = { deviceId: "device", connectionId: "socket-a", sessionId: "session" };
 const reply = (text: string) => ({ text, speechHandled: false });
 
+test("MAC aliases share pending ownership before STT arrives", async () => {
+  const turns = new TurnCoordinator();
+  try {
+    const notification = turns.begin({ ...identity, deviceId: "441bf6e283d8" });
+    expect(turns.pending("44:1B:F6:E2:83:D8")).toBe(true);
+    const microphone = turns.begin({ ...identity, deviceId: "44:1B:F6:E2:83:D8" });
+    expect(turns.current(notification)).toBe(false);
+    expect(turns.pending("441bf6e283d8")).toBe(true);
+    await turns.run(microphone, 1000, async () => reply("speech"));
+    expect(turns.pending("441bf6e283d8")).toBe(false);
+  } finally { turns.close(); }
+});
+
 test("new speech settles old pending work as cancelled and clears its timeout", async () => {
   const turns = new TurnCoordinator();
   try {

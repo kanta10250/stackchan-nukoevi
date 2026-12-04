@@ -32,7 +32,7 @@ export class RelaySecurity {
 
   authorize(request: Request, address: string) {
     const path = new URL(request.url).pathname;
-    const deviceRoute = ["/camera", "/xiaozhi", "/audio", "/device/approval"].includes(path) || /^\/ota(?:\/activate)?\/?$/.test(path);
+    const deviceRoute = ["/camera", "/xiaozhi", "/audio", "/device/approval", "/device/development"].includes(path) || /^\/ota(?:\/activate)?\/?$/.test(path);
     return deviceRoute ? this.device(request, address) : this.admin(request, address);
   }
 }

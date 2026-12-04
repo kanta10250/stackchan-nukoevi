@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CHANNEL = ROOT / 'channels/stackchan'
 REMOTE = r"""
 from pathlib import Path
-import json, os, pwd, secrets, subprocess
+import hashlib, json, os, pwd, secrets, shlex, subprocess, time, urllib.request
 
 def run(*args, capture=False):
     result = subprocess.run(args, check=True, text=True, capture_output=capture, cwd='/')
@@ -96,6 +96,90 @@ run('systemctl', 'daemon-reload')
 run('systemctl', 'enable', 'yonaro-development.service')
 run('systemctl', 'restart', 'yonaro-development.service')
 run('systemctl', 'is-active', 'yonaro-development.service')
+if CONNECT_RELAY:
+    root = Path('/home/kanchan/dev-stack-chan/stackchan-nukoevi/channels/stackchan')
+    environment = Path('/home/kanchan/.config/stackchan/relay.env')
+    if root.is_symlink() or environment.is_symlink():
+        raise RuntimeError('Refusing linked conversation deployment')
+    files = payload['relay']
+    ledger_path = Path('/etc/yonaro-development/relay-sources.json')
+    if ledger_path.is_symlink():
+        raise RuntimeError('Refusing a linked source ledger')
+    ledger = json.loads(ledger_path.read_text()) if ledger_path.exists() else {}
+    originals = {}
+    for name, candidate in files.items():
+        path = root / name
+        if path.is_symlink():
+            raise RuntimeError('Refusing linked conversation source')
+        originals[name] = path.read_text() if path.exists() else None
+        digest = hashlib.sha256(originals[name].encode()).hexdigest() if originals[name] is not None else None
+        if originals[name] != candidate and digest != payload['baseline'][name] and digest != ledger.get(name):
+            raise RuntimeError('Conversation source differs from the checkout baseline: ' + name)
+    original_environment = environment.read_text()
+    variables = {}
+    for line in original_environment.splitlines():
+        if line and not line.startswith('#') and '=' in line:
+            name, value = line.split('=', 1)
+            parsed = shlex.split(value)
+            variables[name] = parsed[0] if len(parsed) == 1 else value
+    worker_token = Path('/etc/yonaro-development/worker.env').read_text().strip().split('=', 1)[1]
+    if worker_token in [variables.get('STACKCHAN_DEVICE_TOKEN'), variables.get('STACKCHAN_ADMIN_TOKEN')]:
+        raise RuntimeError('Development and conversation tokens must differ')
+    additions = {'STACKCHAN_DEVELOPMENT_URL': 'http://127.0.0.1:18081',
+                 'STACKCHAN_DEVELOPMENT_PROJECT': 'web-app', 'STACKCHAN_DEVELOPMENT_TOKEN': worker_token}
+    for name, value in additions.items():
+        if name in variables and variables[name] != value:
+            raise RuntimeError('Existing development relay settings require review')
+    if variables.get('STACKCHAN_AGENT_TRANSPORT') != 'codex' or not variables.get('STACKCHAN_ADMIN_TOKEN'):
+        raise RuntimeError('Expected the existing authenticated Codex conversation relay')
+    account = pwd.getpwnam('kanchan')
+    control = ['runuser', '-u', 'kanchan', '--', 'env', '-i', 'HOME=' + account.pw_dir,
+               'PATH=/usr/bin:/bin', 'XDG_RUNTIME_DIR=/run/user/' + str(account.pw_uid),
+               'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/' + str(account.pw_uid) + '/bus',
+               'systemctl', '--user']
+    backup = Path('/var/lib/yonaro-development/backups') / ('relay-' + secrets.token_hex(12))
+    backup.mkdir(parents=True, mode=0o700)
+    write(backup / 'relay.env', original_environment, 0o600)
+    for name, original in originals.items():
+        if original is not None:
+            write(backup / name, original, 0o600)
+    try:
+        for name, candidate in files.items():
+            write(root / name, candidate)
+            os.chown(root / name, account.pw_uid, account.pw_gid)
+        lines = [line for line in original_environment.splitlines() if line.split('=', 1)[0] not in additions]
+        lines += [name + '=' + value for name, value in additions.items()]
+        write(environment, '\n'.join(lines) + '\n', 0o600)
+        os.chown(environment, account.pw_uid, account.pw_gid)
+        run(*control, 'restart', 'stackchan-relay.service')
+        request = urllib.request.Request('http://127.0.0.1:18080/health',
+                                        headers={'Authorization': 'Bearer ' + variables['STACKCHAN_ADMIN_TOKEN']})
+        healthy = False
+        for attempt in range(30):
+            try:
+                health = json.load(urllib.request.urlopen(request, timeout=2))
+                healthy = health.get('agentTransport') == 'codex' and health.get('audio', {}).get('provider') == 'open-jtalk'
+                if healthy:
+                    break
+            except (OSError, ValueError):
+                pass
+            time.sleep(.2)
+        if not healthy:
+            raise RuntimeError('Conversation health check failed')
+        write(ledger_path, json.dumps({name: hashlib.sha256(candidate.encode()).hexdigest()
+                                     for name, candidate in files.items()}, indent=2) + '\n', 0o600)
+    except Exception:
+        for name, original in originals.items():
+            if original is None:
+                (root / name).unlink(missing_ok=True)
+            else:
+                write(root / name, original)
+                os.chown(root / name, account.pw_uid, account.pw_gid)
+        write(environment, original_environment, 0o600)
+        os.chown(environment, account.pw_uid, account.pw_gid)
+        run(*control, 'restart', 'stackchan-relay.service')
+        raise
+    print('Conversation relay connected to the private worker; source and environment backed up.')
 print('Development supervisor installed; owner authentication and enablement are separate.')
 """
 
@@ -173,6 +257,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--host', default='stackchan-server.local')
     parser.add_argument('--enable', action='store_true')
+    parser.add_argument('--connect-relay', action='store_true')
     args = parser.parse_args()
     if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.:-]*', args.host):
         raise SystemExit('Expected a plain host name or IP address')
@@ -185,7 +270,17 @@ def main():
             bundles[name] = output.read_text()
         payload = {'unit': UNIT, 'runtimeUnit': RUNTIME_UNIT, 'bundles': bundles,
                    'publisher': (ROOT / 'tools/publish-app-preview.py').read_text()}
-        source = 'payload = ' + repr(payload) + '\nENABLE = ' + repr(args.enable) + '\n' + REMOTE
+        if args.connect_relay:
+            import hashlib
+            names = ['server.ts', 'codex-assistant.ts', 'codex-policy.ts', 'turn-coordinator.ts',
+                     'child-command.ts', 'relay-security.ts', 'mqtt-broker.ts', 'development-client.ts',
+                     'development-bridge.ts', 'development-jobs.ts']
+            payload['relay'] = {name: (CHANNEL / name).read_text() for name in names}
+            payload['baseline'] = {}
+            for name in names:
+                previous = subprocess.run(['git', 'show', 'HEAD:channels/stackchan/' + name], cwd=ROOT, capture_output=True)
+                payload['baseline'][name] = hashlib.sha256(previous.stdout).hexdigest() if previous.returncode == 0 else None
+        source = 'payload = ' + repr(payload) + '\nENABLE = ' + repr(args.enable) + '\nCONNECT_RELAY = ' + repr(args.connect_relay) + '\n' + REMOTE
         subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
                         '-o', 'HostKeyAlias=stackchan-server.local', '-o', 'StrictHostKeyChecking=yes',
                         'kanchan@' + args.host, 'sudo', '-n', 'python3', '-'], input=source, text=True, check=True)
