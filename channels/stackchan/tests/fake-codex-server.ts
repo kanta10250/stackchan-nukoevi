@@ -5,7 +5,8 @@ const send = (message: unknown) => process.stdout.write(JSON.stringify(message) 
 let currentTurnId = "";
 let currentPrompt = "";
 let interruptAckPending = false;
-let threadId = "test-dedicated-thread";
+const expectedPermissions = process.argv[3] ?? "stackchan_conversation";
+let threadId = expectedPermissions === "stackchan_development" ? "test-development-thread" : "test-dedicated-thread";
 createInterface({ input: process.stdin }).on("line", (line) => {
   const request = JSON.parse(line);
   const { id, method, params } = request;
@@ -14,7 +15,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   if (id === undefined) return;
   if (method === "initialize") return send({ id, result: {} });
   if (method === "thread/start" || method === "thread/resume") {
-    if (params.permissions !== "stackchan_conversation" || params.approvalPolicy !== "never")
+    if (params.permissions !== expectedPermissions || params.approvalPolicy !== "never")
       return send({ id, error: { message: "unexpected permission policy" } });
     threadId = params.threadId ?? threadId;
     return send({ id, result: { thread: { id: threadId }, model: "fake-model" } });
