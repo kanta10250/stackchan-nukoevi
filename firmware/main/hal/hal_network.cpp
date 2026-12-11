@@ -19,6 +19,7 @@
 
 static std::string _tag           = "Network";
 static bool _is_network_connected = false;
+static std::mutex _sntp_mutex;
 
 static void time_sync_notification_cb(struct timeval* tv)
 {
@@ -28,20 +29,19 @@ static void time_sync_notification_cb(struct timeval* tv)
 
 void Hal::startSntp()
 {
+    std::lock_guard<std::mutex> lock(_sntp_mutex);
+    if (esp_sntp_enabled()) return;
     mclog::tagInfo(_tag, "SNTP init");
-
-    if (esp_sntp_enabled()) {
-    } else {
-        esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
-
-        esp_sntp_setservername(0, "pool.ntp.org");
-        esp_sntp_setservername(1, "time.google.com");
-        esp_sntp_setservername(2, "cn.pool.ntp.org");
-
-        sntp_set_time_sync_notification_cb(time_sync_notification_cb);
-
-        esp_sntp_init();
-    }
+    esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
+    esp_sntp_setservername(0, "pool.ntp.org");
+#if CONFIG_LWIP_SNTP_MAX_SERVERS > 1
+    esp_sntp_setservername(1, "time.google.com");
+#endif
+#if CONFIG_LWIP_SNTP_MAX_SERVERS > 2
+    esp_sntp_setservername(2, "cn.pool.ntp.org");
+#endif
+    sntp_set_time_sync_notification_cb(time_sync_notification_cb);
+    esp_sntp_init();
 }
 
 void Hal::startNetwork(std::function<void(std::string_view)> onLog)

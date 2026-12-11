@@ -25,14 +25,15 @@ async function until(check: () => boolean | Promise<boolean>, timeout = 5000) {
 }
 const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 
-for (const mode of ["off", "stackchan-api", "open-jtalk"] as const) test(`relay isolates STT, cancellation and output (TTS=${mode})`, async () => {
+for (const mode of ["off", "stackchan-api", "open-jtalk", "voicevox"] as const) test(`relay isolates STT, cancellation and output (TTS=${mode})`, async () => {
   const withTts = mode !== "off";
-  const provider = mode === "open-jtalk" ? "open-jtalk" : "stackchan-api";
-  const firstText = mode === "open-jtalk" ? "こんにちは。今日は音声を確認します。" : "first";
+  const provider = mode === "open-jtalk" ? "open-jtalk" : mode === "voicevox" ? "voicevox" : "stackchan-api";
+  const firstText = ["open-jtalk", "voicevox"].includes(mode) ? "こんにちは。今日は音声を確認します。" : "first";
   const directory = mkdtempSync(join(tmpdir(), "stackchan-relay-test-"));
   let transcript = firstText;
   let sttCount = 0;
   let slowSynthesis = false;
+  let voicevoxQueries = 0, voicevoxSyntheses = 0;
   let slowFinished = false;
   let releaseSlow: (() => void) | undefined;
   let delayUpgrade = false;
@@ -45,18 +46,46 @@ for (const mode of ["off", "stackchan-api", "open-jtalk"] as const) test(`relay 
   wav.writeUInt16LE(16, 34); wav.write("data", 36); wav.writeUInt32LE(3200, 40);
   const tts = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req): Promise<Response> {
     const url = new URL(req.url);
+    if (mode === "voicevox") {
+      if (url.pathname === "/audio_query") {
+        voicevoxQueries++;
+        return Response.json({ accent_phrases: [], speedScale: 1, outputSamplingRate: 24000,
+          outputStereo: false, kana: url.searchParams.get("text") });
+      }
+      if (url.pathname === "/cancellable_synthesis") {
+        voicevoxSyntheses++;
+        const query = await req.json() as { kana: string; outputSamplingRate: number; outputStereo: boolean };
+        expect(query).toMatchObject({ outputSamplingRate: 16000, outputStereo: false });
+        if (query.kana === "tts-failure") return new Response("private engine diagnostics", { status: 500 });
+        if (query.kana === "slow" && !slowSynthesis) {
+          slowSynthesis = true;
+          await new Promise<void>((resolve) => { releaseSlow = resolve; });
+          slowFinished = true;
+        }
+        return new Response(wav);
+      }
+      return new Response("not found", { status: 404 });
+    }
     if (url.pathname === "/audio") return new Response(wav);
     if (url.searchParams.get("text") === "slow") { slowSynthesis = true; await new Promise<void>((resolve) => { releaseSlow = resolve; }); slowFinished = true; }
     return Response.json({ mp3DownloadUrl: `http://127.0.0.1:${tts.port}/audio` });
   } });
-  const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0,
+  let upstreamSession = 0;
+  const upstream = Bun.serve<{ session: string }>({ hostname: "127.0.0.1", port: 0,
     async fetch(req, server) {
+      if (new URL(req.url).pathname === "/ota/") {
+        for (const name of ["authorization", "cookie", "x-forwarded-for"])
+          expect(req.headers.has(name)).toBe(false);
+        expect(req.headers.get("host")).toBe(`127.0.0.1:${server.port}`);
+        return Response.json({ websocket: { url: `ws://127.0.0.1:${server.port}`, token: "fake-upstream-token", version: 1 },
+          firmware: { url: "https://invalid.example/not-a-firmware" }, mqtt: { ignored: true } });
+      }
       if (delayUpgrade) {
         delayUpgrade = false;
         upgradePending = true;
         await new Promise<void>((resolve) => { releaseUpgrade = resolve; });
       }
-      return server.upgrade(req) ? undefined : new Response("not found", { status: 404 });
+      return server.upgrade(req, { data: { session: `upstream-session-${++upstreamSession}` } }) ? undefined : new Response("not found", { status: 404 });
     },
     websocket: { message(ws, raw) {
       const input = JSON.parse(String(raw));
@@ -64,10 +93,13 @@ for (const mode of ["off", "stackchan-api", "open-jtalk"] as const) test(`relay 
         ws.send("null");
         ws.send(JSON.stringify({ type: "stt", text: { invalid: true } }));
         ws.send(JSON.stringify({ type: "stt", text: "あ".repeat(8001) })); // byte limit, not character count
-        ws.send(JSON.stringify({ type: "hello", session_id: "fake-stt-session" }));
+        ws.send(JSON.stringify({ type: "hello", session_id: ws.data.session }));
         ws.send(JSON.stringify({ type: "mcp", payload: { id: 99, method: "tools/call", params: { name: "self.camera.take_photo" } } }));
       }
       if (input.type === "listen" && input.state === "stop") {
+        // A reconnect changes the upstream session even while the device's
+        // persistent socket still sends an older session ID (or none).
+        if (input.session_id !== ws.data.session) return;
         sttCount++;
         const message = JSON.stringify({ type: "stt", text: transcript });
         ws.send(message);
@@ -107,8 +139,10 @@ for (const mode of ["off", "stackchan-api", "open-jtalk"] as const) test(`relay 
       NUKOEVI_MQTT_URL: `mqtt://127.0.0.1:${mqttPort}`, STACKCHAN_DEVICE_IP: "127.0.0.1",
       STACKCHAN_DEVICE_TOKEN: deviceToken, STACKCHAN_ADMIN_TOKEN: adminToken,
       STACKCHAN_RELAY_STATE_PATH: statePath, STACKCHAN_CODEX_STATE_DIR: join(directory, "conversation"),
+      STACKCHAN_UPSTREAM_OTA_URL: `http://127.0.0.1:${upstream.port}/ota/`,
       STACKCHAN_CODEX_BIN: wrapper, STACKCHAN_IRODORI_TTS_ENABLED: withTts ? "1" : "0",
       STACKCHAN_IRODORI_TTS_URL: `http://127.0.0.1:${tts.port}/synthesis`,
+      STACKCHAN_VOICEVOX_URL: `http://127.0.0.1:${tts.port}`,
       STACKCHAN_IRODORI_TTS_PROVIDER: provider, STACKCHAN_IRODORI_TTS_AUDIO_TRANSPORT: "websocket",
       STACKCHAN_AUDIO_MQTT_FALLBACK: "0", STACKCHAN_FAST_PROVISIONAL_MQTT_FALLBACK: "0",
       STACKCHAN_REPLY_TIMEOUT_MS: "1500", STACKCHAN_FAST_PROVISIONAL_REPLY: "0",
@@ -176,7 +210,7 @@ for (const mode of ["off", "stackchan-api", "open-jtalk"] as const) test(`relay 
     client = mqtt.connect(`mqtt://127.0.0.1:${mqttPort}`, { username: "stackchan-device", password: deviceToken,
       clientId: "nukoevi-stackchan-441BF6E283D8", reconnectPeriod: 0 });
     await new Promise<void>((resolve, reject) => { client!.once("connect", () => resolve()); client!.once("error", reject); });
-    if (developmentJobs) {
+    if (developmentJobs || mode === "voicevox") {
       client.on("message", (_topic, payload) => mqttReplies.push(JSON.parse(payload.toString())));
       await client.subscribeAsync("nukoevi/output/text");
     }
@@ -185,7 +219,7 @@ for (const mode of ["off", "stackchan-api", "open-jtalk"] as const) test(`relay 
     device.send(JSON.stringify({ type: "listen", state: "start" }));
     device.send(JSON.stringify({ type: "listen", state: "stop" }));
     await until(() => messages.some((m) => isReply(m) && m.text === firstText));
-    if (mode === "open-jtalk") {
+    if (["open-jtalk", "voicevox"].includes(mode)) {
       await until(() => messages.some((m) => m.type === "audio.stop"));
       // The device closes its audio socket at stop: one reply must use one stream.
       expect(messages.filter((m) => m.type === "audio.start").map((m) => m.text)).toEqual([firstText]);
@@ -195,9 +229,20 @@ for (const mode of ["off", "stackchan-api", "open-jtalk"] as const) test(`relay 
       last: z.record(z.string(), z.unknown()).optional() }).passthrough() }).passthrough()
       .parse(await (await fetch(`${url}/health`, { headers: { Authorization: `Bearer ${adminToken}` } })).json());
     expect(health.audio.provider).toBe(provider);
+    if (mode === "voicevox") {
+      expect(voicevoxQueries).toBe(2);
+      expect(voicevoxSyntheses).toBe(2);
+      expect(health.audio.credit).toBe("VOICEVOX:雨晴はう");
+      expect(typeof health.audio.last?.synthesisMs).toBe("number");
+      expect(mqttReplies.some((reply) => reply.type === "audio.prepare" && reply.text === "...")).toBe(true);
+      expect(mqttReplies.filter((reply) => reply.type === "output.text" && reply.text === firstText)).toHaveLength(1);
+    }
     expect(health.audio.last ?? {}).not.toHaveProperty("text");
     expect(JSON.stringify(health)).not.toContain(deviceToken);
     expect(JSON.stringify(health)).not.toContain(adminToken);
+    const strings = (value: unknown): string[] => typeof value === "string" ? [value] : value && typeof value === "object"
+      ? Object.values(value).flatMap(strings) : [];
+    expect(strings(health).join("\n")).not.toContain(firstText);
     await client.publishAsync("nukoevi/input/text", JSON.stringify({ id: "different-device-id", type: "input.text", source: "stackchan", text: firstText }), { qos: 1 });
     await Bun.sleep(50);
     expect(calls().filter((c) => c.method === "turn/start")).toHaveLength(1);
@@ -228,13 +273,30 @@ for (const mode of ["off", "stackchan-api", "open-jtalk"] as const) test(`relay 
       device.send(JSON.stringify({ type: "listen", state: "start" }));
       device.send(JSON.stringify({ type: "listen", state: "stop" }));
       await until(() => slowSynthesis);
-      transcript = "C";
+      if (mode === "voicevox") {
+        // The caption is withheld while the real audio pipeline is waiting.
+        expect(mqttReplies.some((reply) => reply.type === "output.text" && reply.text === "slow")).toBe(false);
+      }
+      // Repeating the same text must not reuse the cancelled VOICEVOX request.
+      const nextText = mode === "voicevox" ? "slow" : "C";
+      transcript = nextText;
       device.send(JSON.stringify({ type: "listen", state: "start" }));
       device.send(JSON.stringify({ type: "listen", state: "stop" }));
-      await until(() => messages.some((m) => isReply(m) && m.text === "C"));
-      expect(messages.filter(isReply).map((m) => m.text)).toEqual([firstText, "B", "C"]);
+      await until(() => messages.some((m) => isReply(m) && m.text === nextText));
+      expect(messages.filter(isReply).map((m) => m.text)).toEqual([firstText, "B", nextText]);
       expect(slowFinished).toBe(false);
       expect(otherAudioMessages).toBe(0);
+      if (mode === "voicevox") {
+        await until(() => mqttReplies.some((reply) => reply.type === "output.text" && reply.text === nextText));
+        expect(mqttReplies.filter((reply) => reply.type === "output.text" && reply.text === nextText)).toHaveLength(1);
+        const offset = messages.length;
+        transcript = "tts-failure";
+        device.send(JSON.stringify({ type: "listen", state: "start" }));
+        device.send(JSON.stringify({ type: "listen", state: "stop" }));
+        await until(() => mqttReplies.some((reply) => reply.type === "output.text" && reply.text === "tts-failure"));
+        expect(messages.slice(offset).some((message) => isReply(message) && message.text === "tts-failure")).toBe(false);
+        expect(mqttReplies.filter((reply) => reply.type === "output.text" && reply.text === "tts-failure")).toHaveLength(1);
+      }
     }
     if (developmentJobs) {
       const control = (action: string, extra: Record<string, string> = {}) => fetch(url + "/device/development", {

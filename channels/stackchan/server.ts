@@ -15,11 +15,16 @@ import { CodexAssistant } from "./codex-assistant";
 import { DevelopmentClient, DevelopmentClientError } from "./development-client";
 import { DevelopmentBridge } from "./development-bridge";
 import { synthesizeOpenJtalk } from "./open-jtalk";
+import { synthesizeVoicevox, voicevoxCredit, voicevoxTextChunks } from "./voicevox";
+import { oggOpusPackets, encodePcmStream, wavPcm } from "./opus-stream";
+import { speechAudio, speechLimits } from "./audio-format";
 import { TurnCoordinator, type TurnToken } from "./turn-coordinator";
 import { RelaySecurity } from "./relay-security";
 import { EmbeddedMqttBroker } from "./mqtt-broker";
 import { writePrivate } from "./private-state";
 import { z } from "zod";
+import { SocketOwners } from "./socket-owners";
+import { boundedJson } from "./bounded-json";
 
 const host = process.env.STACKCHAN_CHANNEL_HOST ?? "0.0.0.0";
 const publicHost = process.env.STACKCHAN_PUBLIC_HOST ?? "192.168.1.10";
@@ -111,7 +116,7 @@ const evictlBin =
 const evictlIdentity = process.env.STACKCHAN_EVICTL_IDENTITY ?? "nukoevi";
 
 type StackChanAgentTransport = "mqtt" | "claude-code-channels" | "evictl" | "codex";
-type IrodoriTtsProvider = "stackchan-api" | "zerogpu-direct" | "open-jtalk";
+type IrodoriTtsProvider = "stackchan-api" | "zerogpu-direct" | "open-jtalk" | "voicevox";
 type IrodoriTtsAudioTransport = "auto" | "websocket" | "mqtt";
 type MqttQos = 0 | 1 | 2;
 
@@ -135,6 +140,7 @@ function stackChanAgentTransportFromEnv(): StackChanAgentTransport {
 function irodoriTtsProviderFromEnv(): IrodoriTtsProvider {
   const value = (process.env.STACKCHAN_IRODORI_TTS_PROVIDER ?? "").toLowerCase();
   if (value === "open-jtalk") return "open-jtalk";
+  if (value === "voicevox") return "voicevox";
   if (value === "zerogpu" || value === "zerogpu-direct" || value === "direct")
     return "zerogpu-direct";
   if (value === "stackchan-api" || value === "api") return "stackchan-api";
@@ -161,6 +167,7 @@ if (codexMode && (!deviceIp || !deviceToken || !adminToken))
   throw new Error("Codex mode requires STACKCHAN_DEVICE_IP, STACKCHAN_DEVICE_TOKEN and STACKCHAN_ADMIN_TOKEN");
 const security = new RelaySecurity(deviceIp, deviceToken, adminToken);
 const turns = new TurnCoordinator();
+const socketOwners = new SocketOwners<ServerWebSocket<StackChanConnection>>();
 const development = codexMode && process.env.STACKCHAN_DEVELOPMENT_URL
   ? new DevelopmentBridge(new DevelopmentClient(process.env.STACKCHAN_DEVELOPMENT_URL,
     process.env.STACKCHAN_DEVELOPMENT_TOKEN ?? "", process.env.STACKCHAN_DEVELOPMENT_PROJECT ?? "web-app"))
@@ -257,7 +264,7 @@ type ClaudeReply = {
 type MqttAudioPublishSession = {
   id: string;
   text: string;
-  ttsProvider?: "irodori" | "macos-say" | "open-jtalk";
+  ttsProvider?: "irodori" | "macos-say" | "open-jtalk" | "voicevox";
   requestId?: string;
   kind?: "provisional" | "reply";
   chunkIndex?: number;
@@ -338,7 +345,7 @@ type TurnTrace = {
     synthesisDurationMs?: number;
     publishDurationMs?: number;
     durationMs?: number;
-    ttsProvider?: "irodori" | "macos-say" | "open-jtalk";
+    ttsProvider?: "irodori" | "macos-say" | "open-jtalk" | "voicevox";
     error?: string;
   }>;
   error?: string;
@@ -373,6 +380,7 @@ let mqttStateCount = 0;
 let assistantSpeechSending = false;
 let mqttAssistantAudioSending = false;
 let assistantAudioGeneration = 0;
+let assistantSynthesisController = new AbortController();
 let lastAssistantAudioCancel: { reason: string; ts: string } | undefined;
 let irodoriWarmupInFlight: Promise<void> | undefined;
 let irodoriWarmupAbortController: AbortController | undefined;
@@ -825,8 +833,16 @@ async function publishMqttInput(event: NukoeviMqttEvent) {
   await publishMqtt(mqttInputTopic, event);
 }
 
-async function publishMqttOutput(event: NukoeviMqttEvent) {
-  await publishMqtt(mqttOutputTopic, event);
+function synchronizeSpeechCaption() {
+  return codexMode && irodoriTtsEnabled && irodoriTtsProvider === "voicevox";
+}
+
+async function publishMqttOutput(event: NukoeviMqttEvent, audioReady = false) {
+  // The existing device opens its audio socket on this topic. Keep that
+  // handshake early, then reveal the answer alongside the first audio frame.
+  const output = synchronizeSpeechCaption() && !audioReady && event.type === "output.text"
+    ? { ...event, type: "audio.prepare", text: "..." } : event;
+  await publishMqtt(mqttOutputTopic, output);
 }
 
 async function speakFastProvisionalReply(requestId: string, sessionId: string, deviceId: string) {
@@ -865,6 +881,8 @@ async function publishStackChanState(state: string, values: Partial<NukoeviMqttE
 
 function cancelAssistantAudio(reason: string) {
   assistantAudioGeneration += 1;
+  assistantSynthesisController.abort();
+  assistantSynthesisController = new AbortController();
   pendingMqttAssistantAudio.length = 0;
   pendingAssistantSpeech.length = 0;
   lastAssistantAudioCancel = { reason, ts: nowIso() };
@@ -1231,68 +1249,6 @@ async function waitForStackChanAudioSockets(timeoutMs: number) {
   }
 }
 
-function concatUint8Arrays(chunks: Uint8Array[]) {
-  const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
-  const output = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    output.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return output;
-}
-
-function hasAsciiPrefix(value: Uint8Array, prefix: string) {
-  if (value.byteLength < prefix.length) return false;
-  for (let index = 0; index < prefix.length; index++) {
-    if (value[index] !== prefix.charCodeAt(index)) return false;
-  }
-  return true;
-}
-
-function oggOpusPackets(ogg: Uint8Array) {
-  const packets: Uint8Array[] = [];
-  let offset = 0;
-  let current: Uint8Array[] = [];
-
-  while (offset + 27 <= ogg.byteLength) {
-    if (String.fromCharCode(...ogg.slice(offset, offset + 4)) !== "OggS") {
-      throw new Error(`invalid ogg capture pattern at ${offset}`);
-    }
-
-    const segmentCount = ogg[offset + 26];
-    const segmentTableOffset = offset + 27;
-    const payloadOffset = segmentTableOffset + segmentCount;
-    if (payloadOffset > ogg.byteLength) {
-      throw new Error("truncated ogg segment table");
-    }
-
-    const segmentSizes = ogg.slice(segmentTableOffset, payloadOffset);
-    const payloadSize = segmentSizes.reduce((sum, value) => sum + value, 0);
-    const pageEnd = payloadOffset + payloadSize;
-    if (pageEnd > ogg.byteLength) {
-      throw new Error("truncated ogg payload");
-    }
-
-    let cursor = payloadOffset;
-    for (const size of segmentSizes) {
-      current.push(ogg.slice(cursor, cursor + size));
-      cursor += size;
-      if (size < 255) {
-        const packet = concatUint8Arrays(current);
-        current = [];
-        if (!hasAsciiPrefix(packet, "OpusHead") && !hasAsciiPrefix(packet, "OpusTags")) {
-          packets.push(packet);
-        }
-      }
-    }
-
-    offset = pageEnd;
-  }
-
-  return packets;
-}
-
 function encodeAudioToOpusPackets(audio: Uint8Array) {
   const result = spawnSync(
     "ffmpeg",
@@ -1385,24 +1341,53 @@ function setIrodoriOpusCache(text: string, packets: Uint8Array[]) {
   }
 }
 
-async function getOrCreateIrodoriOpusPackets(text: string) {
+async function getOrCreateIrodoriOpusPackets(text: string, requestId?: string) {
   const cached = getIrodoriOpusCache(text);
   if (cached) return cached;
 
   const key = irodoriOpusCacheKey(text);
-  const inFlight = irodoriOpusInFlight.get(key);
+  const inFlightKey = irodoriTtsProvider === "voicevox" ? `${assistantAudioGeneration}:${requestId ?? ""}:${key}` : key;
+  const inFlight = irodoriOpusInFlight.get(inFlightKey);
   if (inFlight) return await inFlight;
 
   const promise = (async () => {
-    const mp3 = await synthesizeAssistantAudio(text);
+    const mp3 = await synthesizeAssistantAudio(text, requestId);
     const packets = encodeAudioToOpusPackets(mp3);
     setIrodoriOpusCache(text, packets);
     return packets;
   })().finally(() => {
-    irodoriOpusInFlight.delete(key);
+    irodoriOpusInFlight.delete(inFlightKey);
   });
-  irodoriOpusInFlight.set(key, promise);
+  irodoriOpusInFlight.set(inFlightKey, promise);
   return await promise;
+}
+
+function assistantSpeechSignal(requestId?: string) {
+  const token = requestId ? turns.find(requestId) : undefined;
+  const turnSignal = requestId?.startsWith("turn-")
+    ? token ? turns.outputSignal(token) : AbortSignal.abort() : undefined;
+  return turnSignal ? AbortSignal.any([turnSignal, assistantSynthesisController.signal]) : assistantSynthesisController.signal;
+}
+
+async function* voicevoxReplyPackets(text: string, requestId: string | undefined, synthesisDone: () => void) {
+  const signal = assistantSpeechSignal(requestId);
+  const packets: Uint8Array[] = [];
+  const source = async function* (signal: AbortSignal) {
+    let bytes = 0;
+    for (const chunk of voicevoxTextChunks(text)) {
+      const wav = await synthesizeVoicevox(chunk, { url: process.env.STACKCHAN_VOICEVOX_URL, signal });
+      const pcm = wavPcm(wav);
+      bytes += pcm.byteLength;
+      if (bytes > speechLimits.pcmBytes) throw new Error("Speech PCM exceeded its byte limit");
+      yield pcm;
+    }
+    synthesisDone();
+  };
+  for await (const packet of encodePcmStream(source, signal)) {
+    packets.push(packet);
+    yield packet;
+  }
+  if (!signal.aborted && canOutput(requestId)) setIrodoriOpusCache(text, packets);
 }
 
 async function prewarmIrodoriOpusChunks(chunks: string[]) {
@@ -1651,7 +1636,7 @@ function cancelIrodoriWarmup(reason: string) {
 }
 
 async function warmIrodoriTts() {
-  if (!irodoriTtsEnabled || irodoriTtsProvider === "open-jtalk") return;
+  if (!irodoriTtsEnabled || irodoriTtsProvider === "open-jtalk" || irodoriTtsProvider === "voicevox") return;
   if (irodoriWarmupInFlight) return await irodoriWarmupInFlight;
 
   const now = Date.now();
@@ -1708,7 +1693,11 @@ async function warmIrodoriTts() {
   await irodoriWarmupInFlight;
 }
 
-async function synthesizeAssistantAudio(text: string) {
+async function synthesizeAssistantAudio(text: string, requestId?: string) {
+  if (irodoriTtsProvider === "voicevox") {
+    return synthesizeVoicevox(text, { url: process.env.STACKCHAN_VOICEVOX_URL,
+      signal: assistantSpeechSignal(requestId) });
+  }
   if (irodoriTtsProvider === "open-jtalk") {
     return synthesizeOpenJtalk(text, {
       dictionary: process.env.STACKCHAN_OPEN_JTALK_DICTIONARY,
@@ -1762,7 +1751,7 @@ async function sendStackChanAssistant(
   if (irodoriTtsEnabled) {
     try {
       log(`Irodori TTS request: ${normalized}`);
-      const mp3 = await awaitOwned(requestId, synthesizeAssistantAudio(normalized));
+      const mp3 = await awaitOwned(requestId, synthesizeAssistantAudio(normalized, requestId));
       if (!canOutput(requestId)) return;
       const packets = encodeMp3ToOpusPackets(mp3);
       log(`Irodori TTS packets: ${packets.length}`);
@@ -1802,6 +1791,18 @@ async function publishMqttAssistantAudio(
   if (!mqttEnabled || !irodoriTtsEnabled || !canOutput(options.requestId)) return;
 
   const generation = assistantAudioGeneration;
+  let packetStream: AsyncGenerator<Uint8Array> | undefined;
+  let streamSockets: ServerWebSocket<StackChanConnection>[] = [];
+  let streamStopped = false;
+  let captionRevealed = false;
+  const revealCaption = async () => {
+    if (captionRevealed || !synchronizeSpeechCaption() || assistantAudioCanceled(generation) || !canOutput(options.requestId)) return;
+    captionRevealed = true;
+    const owner = options.requestId ? turns.find(options.requestId) : undefined;
+    await publishMqttOutput(mqttEvent("output.text", text, { correlation_id: options.requestId,
+      source: "stackchan-relay", target: "stackchan", session_id: owner?.sessionId,
+      device_id: owner?.deviceId }), true);
+  };
   const audioId = randomUUID();
   const started = Date.now();
   const session: MqttAudioPublishSession = {
@@ -1840,24 +1841,37 @@ async function publishMqttAssistantAudio(
     const useLocalTts =
       fastLocalTtsEnabled &&
       (!fastLocalTtsFirstChunkOnly || options.chunkIndex === undefined || options.chunkIndex === 0);
-    session.ttsProvider = useLocalTts ? "macos-say" : irodoriTtsProvider === "open-jtalk" ? "open-jtalk" : "irodori";
+    session.ttsProvider = useLocalTts ? "macos-say"
+      : irodoriTtsProvider === "open-jtalk" || irodoriTtsProvider === "voicevox" ? irodoriTtsProvider : "irodori";
     log(
       `${session.ttsProvider} TTS request: ${audioId} transport=${irodoriTtsAudioTransport} ${text}`,
     );
     const synthesisStarted = Date.now();
     session.synthesisStartedAt = nowIso();
-    let packets = provisional
+    const cached = getIrodoriOpusCache(text);
+    const streaming = irodoriTtsProvider === "voicevox" && irodoriTtsAudioTransport === "websocket" &&
+      !stackChanAudioMqttFallback && !useLocalTts && !provisional && !cached;
+    const synthesisDone = () => {
+      session.synthesisFinishedAt = nowIso();
+      session.synthesisDurationMs = Date.now() - synthesisStarted;
+    };
+    let packets: Uint8Array[] | undefined;
+    if (streaming) {
+      packetStream = voicevoxReplyPackets(text, options.requestId, synthesisDone);
+      const first = await awaitOwned(options.requestId, packetStream.next());
+      if (first.done) throw new Error("VOICEVOX produced no audio packets");
+      packets = [first.value];
+    } else packets = provisional
       ? await awaitOwned(options.requestId, getFastProvisionalOpusPackets(text))
       : useLocalTts
         ? undefined
-        : await awaitOwned(options.requestId, getOrCreateIrodoriOpusPackets(text));
+        : await awaitOwned(options.requestId, getOrCreateIrodoriOpusPackets(text, options.requestId));
     const audio = packets
       ? undefined
       : useLocalTts
         ? synthesizeMacOsSpeech(text)
-        : await awaitOwned(options.requestId, synthesizeAssistantAudio(text));
-    session.synthesisFinishedAt = nowIso();
-    session.synthesisDurationMs = Date.now() - synthesisStarted;
+        : await awaitOwned(options.requestId, synthesizeAssistantAudio(text, options.requestId));
+    if (!streaming) synthesisDone();
     const encodeStarted = Date.now();
     if (!packets) {
       if (!audio) throw new Error("Missing synthesized audio");
@@ -1869,7 +1883,7 @@ async function publishMqttAssistantAudio(
       return;
     }
     session.encodeDurationMs = Date.now() - encodeStarted;
-    session.total = packets.length;
+    session.total = streaming ? 0 : packets.length;
     session.publishStartedAt = nowIso();
     const publishStarted = Date.now();
     const allowWebSocketAudio = irodoriTtsAudioTransport !== "mqtt";
@@ -1881,22 +1895,20 @@ async function publishMqttAssistantAudio(
     if (!canOutput(options.requestId) || assistantAudioCanceled(generation)) return;
     const token = options.requestId ? turns.find(options.requestId) : undefined;
     const audioSockets = allowWebSocketAudio ? Array.from(stackChanAudioSockets)
-      .filter((ws) => !token || sameDeviceId(ws.data.deviceId, token.deviceId)) : [];
+      .filter((ws) => socketOwners.current(ws) && (!token || sameDeviceId(ws.data.deviceId, token.deviceId))) : [];
+    await revealCaption();
+    if (!canOutput(options.requestId) || assistantAudioCanceled(generation)) return;
     if (audioSockets.length > 0) {
+      if (streaming) streamSockets = audioSockets;
       session.transport = "ws";
       session.frameDelayMs = irodoriTtsFrameDelayMs;
       const startMessage = JSON.stringify({
         type: "audio.start",
         audio_id: audioId,
         text,
-        sample_rate: 16000,
-        frame_duration: 60,
-        total: packets.length,
-      });
-      const stopMessage = JSON.stringify({
-        type: "audio.stop",
-        audio_id: audioId,
-        total: packets.length,
+        sample_rate: speechAudio.sampleRateHz,
+        frame_duration: speechAudio.opusFrameMs,
+        total: session.total,
       });
       log(
         `${session.ttsProvider} WS audio packets: ${audioId} total=${packets.length} clients=${audioSockets.length} delay=${irodoriTtsFrameDelayMs} synthesis=${session.synthesisDurationMs} encode=${session.encodeDurationMs}`,
@@ -1904,12 +1916,17 @@ async function publishMqttAssistantAudio(
       for (const ws of audioSockets) {
         ws.send(startMessage);
       }
-      for (let i = 0; i < packets.length; i++) {
+      const packetSource = async function* () {
+        yield* packets!;
+        if (packetStream) yield* packetStream;
+      };
+      let index = 0;
+      for await (const packet of packetSource()) {
         if (assistantAudioCanceled(generation) || !canOutput(options.requestId)) {
           markAssistantAudioCanceled(session, trace, audioId, started);
           return;
         }
-        if (i === 0) {
+        if (index === 0) {
           session.firstFrameAt = nowIso();
           if (trace && !trace.firstAudioFrameAt) {
             trace.firstAudioFrameAt = session.firstFrameAt;
@@ -1917,18 +1934,21 @@ async function publishMqttAssistantAudio(
           }
         }
         for (const ws of audioSockets) {
-          ws.send(packets[i]);
+          ws.send(packet);
         }
-        session.published = i + 1;
+        session.published = ++index;
         session.lastFrameAt = nowIso();
         if (irodoriTtsFrameDelayMs > 0) {
           await sleep(irodoriTtsFrameDelayMs);
         }
       }
       if (!canOutput(options.requestId) || assistantAudioCanceled(generation)) return;
+      session.total = session.published;
+      const stopMessage = JSON.stringify({ type: "audio.stop", audio_id: audioId, total: session.total });
       for (const ws of audioSockets) {
         ws.send(stopMessage);
       }
+      streamStopped = true;
     } else if (
       irodoriTtsAudioTransport === "websocket" &&
       !(provisional && fastProvisionalMqttFallback) &&
@@ -2013,6 +2033,15 @@ async function publishMqttAssistantAudio(
       trace.status = "error";
     }
     log(`Irodori TTS skipped: ${err}`);
+  } finally {
+    await packetStream?.return(undefined);
+    if (!streamStopped && streamSockets.length && !assistantAudioCanceled(generation) && canOutput(options.requestId)) {
+      for (const ws of streamSockets) if (ws.readyState === WebSocket.OPEN)
+        ws.send(JSON.stringify({ type: "audio.stop", audio_id: audioId, total: session.published }));
+    }
+    // A valid text reply remains useful if TTS fails. A cancelled turn must
+    // never reveal a late caption over its replacement.
+    await revealCaption();
   }
 }
 
@@ -2058,9 +2087,8 @@ function queueMqttAssistantAudio(
 ) {
   const normalized = normalizeText(text);
   if (!normalized || !mqttEnabled || !irodoriTtsEnabled || !canOutput(options.requestId)) return;
-  // The device closes the audio socket at stop. Local synthesis is fast enough
-  // to send the whole reply as one stream instead of closing between sentences.
-  const chunks = irodoriTtsProvider === "open-jtalk" ? [normalized] : splitAssistantAudioText(normalized);
+  // Keep a local reply in one stream: the device closes its audio socket at stop.
+  const chunks = ["open-jtalk", "voicevox"].includes(irodoriTtsProvider) ? [normalized] : splitAssistantAudioText(normalized);
   if (options.kind !== "provisional") {
     void prewarmIrodoriOpusChunks(chunks);
   }
@@ -2200,21 +2228,17 @@ async function fetchUpstreamOta(req: Request) {
   const body = await req.text();
   const response = await fetch(upstreamOtaUrl, {
     method: req.method,
+    redirect: "error", signal: AbortSignal.timeout(10000),
     headers: Object.fromEntries(Object.entries(headerObject(req.headers)).filter(([key]) =>
-      !codexMode || !["authorization", "cookie"].includes(key.toLowerCase()))),
+      !codexMode || ["activation-version", "device-id", "client-id", "serial-number", "user-agent",
+        "accept-language", "content-type"].includes(key.toLowerCase()))),
     body: req.method === "GET" || req.method === "HEAD" ? undefined : body,
   });
-  const text = await response.text();
-  let json: Record<string, unknown>;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    throw new Error(`upstream OTA returned non JSON: ${response.status}`);
-  }
   if (!response.ok) {
-    throw new Error(`upstream OTA failed: ${response.status} ${text}`);
+    await response.body?.cancel();
+    throw new Error(`upstream OTA failed: ${response.status}`);
   }
-  return json;
+  return z.record(z.string(), z.unknown()).parse(await boundedJson(response));
 }
 
 function parseUpstreamConfig(json: Record<string, unknown>): UpstreamConfig | undefined {
@@ -2310,10 +2334,19 @@ async function askClaude(
 ): Promise<ClaudeReply> {
   const token = socket?.data.turn ?? turns.begin({ deviceId, sessionId, connectionId: randomUUID() });
   const id = token.requestId;
+  if (codexMode && !turnTracesByRequest.has(id)) rememberTurnTrace({ requestId: id, source: socket ? "stackchan" : "http",
+    sessionId, deviceId, text, status: "pending", sttAt: nowIso(), audioChunks: [] });
   const outcome = await turns.run(token, assistantTimeoutMs, async (signal) => {
     if (codex) {
       const developmentReply = await development?.speech(id, deviceId, text);
-      return { text: developmentReply ?? await codex.reply(text, undefined, signal), speechHandled: false };
+      if (developmentReply !== undefined) {
+        return { text: developmentReply, speechHandled: false };
+      }
+      const response = await codex.reply(text, undefined, signal);
+      signal.throwIfAborted();
+      const trace = turnTracesByRequest.get(id);
+      if (trace) trace.replyToolAt = nowIso();
+      return { text: response, speechHandled: false };
     }
     return new Promise<ClaudeReply>((resolve) => {
       const cancel = () => { pending.delete(id); resolve({ text: "", speechHandled: true, cancelled: true }); };
@@ -2358,6 +2391,7 @@ class UpstreamConnection {
   private handshakeResolve?: () => void;
   private handshakePromise?: Promise<void>;
   private mcpResponseCount = 0;
+  private upstreamSessionId?: string;
 
   constructor(
     private readonly local: ServerWebSocket<StackChanConnection>,
@@ -2368,7 +2402,10 @@ class UpstreamConnection {
 
   async send(value: string | Uint8Array | ArrayBuffer | Buffer) {
     await this.ensureOpen();
-    if (this.closed || this.local.data.upstream !== this) return;
+    if (this.closed || this.local.data.upstream !== this || !socketOwners.current(this.local)) return;
+    if (codexMode && typeof value === "string") {
+      try { if (JSON.parse(value).type === "mcp") return; } catch {}
+    }
     if (this.handshaking) {
       if (typeof value === "string") {
         try {
@@ -2396,6 +2433,18 @@ class UpstreamConnection {
           this.startHandshake("hello sent to upstream");
           return;
         }
+      } catch {}
+    }
+    this.sendUpstream(value);
+  }
+
+  private sendUpstream(value: string | Uint8Array | ArrayBuffer | Buffer) {
+    if (this.closed || !socketOwners.current(this.local)) return;
+    if (typeof value === "string" && this.upstreamSessionId) {
+      try {
+        const message = JSON.parse(value);
+        if (["listen", "abort", "mcp"].includes(message.type))
+          value = JSON.stringify({ ...message, session_id: this.upstreamSessionId });
       } catch {}
     }
     this.ws?.send(typeof value === "string" ? value : new Uint8Array(value));
@@ -2435,7 +2484,7 @@ class UpstreamConnection {
     this.handshaking = false;
     log(`upstream handshake complete, flushing ${this.pendingMessages.length} queued messages`);
     for (const msg of this.pendingMessages) {
-      this.ws?.send(typeof msg === "string" ? msg : new Uint8Array(msg));
+      this.sendUpstream(msg);
     }
     this.pendingMessages = [];
     this.handshakeResolve?.();
@@ -2495,7 +2544,7 @@ class UpstreamConnection {
   }
 
   private handleMessage(data: unknown) {
-    if (this.closed || this.local.data.upstream !== this) return;
+    if (this.closed || this.local.data.upstream !== this || !socketOwners.current(this.local)) return;
     if (this.local.data.turn && !turns.current(this.local.data.turn)) return;
     if (typeof data !== "string") {
       const bytes =
@@ -2547,6 +2596,15 @@ class UpstreamConnection {
       const parsedRequest = upstreamMcpSchema.safeParse(message.payload);
       if (!parsedRequest.success) return;
       const request = parsedRequest.data;
+      if (request.id === undefined) return;
+      if (request.method === "initialize" || request.method === "tools/list") {
+        this.sendUpstream(JSON.stringify({ type: "mcp", payload: { jsonrpc: "2.0", id: request.id,
+          result: request.method === "tools/list" ? { tools: [] } : {
+            protocolVersion: "2024-11-05", capabilities: { tools: {} },
+            serverInfo: { name: "stackchan-speech-relay", version: "1" },
+          } } }));
+        return;
+      }
       if (request.method && !["initialize", "tools/list"].includes(request.method)) {
         this.ws?.send(JSON.stringify({ type: "mcp", payload: { jsonrpc: "2.0", id: request.id,
           error: { code: -32601, message: "Device actions are disabled on the speech upstream" } } }));
@@ -2555,7 +2613,12 @@ class UpstreamConnection {
     }
 
     if (message.type === "hello") {
-      if (message.session_id) this.local.data.sessionId = message.session_id;
+      if (message.session_id) {
+        this.upstreamSessionId = message.session_id;
+        this.local.data.sessionId = message.session_id;
+      }
+      // In Codex mode the speech upstream owns STT only; it has no device tools.
+      if (codexMode) this.completeHandshake();
       this.local.send(data);
       return;
     }
@@ -2595,9 +2658,9 @@ class UpstreamConnection {
   }
 
   private abortUpstream() {
-    const sessionId = this.local.data.sessionId;
+    const sessionId = this.upstreamSessionId;
     if (!sessionId) return;
-    this.ws?.send(JSON.stringify({ session_id: sessionId, type: "abort" }));
+    this.sendUpstream(JSON.stringify({ session_id: sessionId, type: "abort" }));
   }
 }
 
@@ -2933,14 +2996,16 @@ setTimeout(() => {
   void warmFastProvisionalAudio();
 }, 0);
 
-if (httpServerEnabled) {
-  Bun.serve<StackChanConnection>({
-    hostname: host,
-    port,
+const relayServers: ReturnType<typeof Bun.serve<StackChanConnection>>[] = [];
+function serveRelay(bindHost: string, bindPort: number) {
+  const listener = Bun.serve<StackChanConnection>({
+    hostname: bindHost,
+    port: bindPort,
     maxRequestBodySize: 65536,
     async fetch(req, server) {
       const url = new URL(req.url);
-      if (codexMode && !security.authorize(req, server.requestIP(req)?.address ?? ""))
+      const address = server.requestIP(req)?.address ?? "";
+      if (codexMode && !security.authorize(req, address))
         return new Response("unauthorized", { status: 401 });
       if (codexMode && url.pathname.startsWith("/debug/")) return new Response("disabled", { status: 404 });
       if (url.pathname === "/device/development") {
@@ -2963,14 +3028,19 @@ if (httpServerEnabled) {
       }
       if (codexMode && url.pathname === "/health") {
         const last = recentMqttAudioPublishes.at(-1);
+        const latestTurn = recentTurnTraces.at(-1);
         return Response.json({ agentTransport: "codex",
           codex: { ready: codex?.status().ready, busy: codex?.status().busy, model: codex?.status().model },
           clients: stackChanSockets.size,
           mqtt: { deviceConnections: secureBroker?.deviceIds().length ?? 0 },
-          audio: { provider: irodoriTtsProvider, clients: stackChanAudioSockets.size,
+          audio: { provider: irodoriTtsProvider, credit: irodoriTtsProvider === "voicevox" ? voicevoxCredit : undefined,
+            clients: stackChanAudioSockets.size,
             queued: pendingMqttAssistantAudio.length, sending: mqttAssistantAudioSending,
             last: last ? { generated: Boolean(last.synthesisFinishedAt), frames: last.total,
-              sent: last.published, failed: Boolean(last.error), transport: last.transport } : undefined },
+              sent: last.published, failed: Boolean(last.error), transport: last.transport,
+              synthesisMs: last.synthesisDurationMs, encodeMs: last.encodeDurationMs,
+              publishMs: last.publishDurationMs } : undefined },
+          latency: latestTurn ? turnTraceView(latestTurn).latency : undefined,
         });
       }
       if (url.pathname === "/health") {
@@ -3150,6 +3220,8 @@ if (httpServerEnabled) {
     websocket: {
       maxPayloadLength: 65536,
       open(ws) {
+        ws.data.connectionId = randomUUID();
+        socketOwners.claim(ws);
         if (ws.data.kind === "audio") {
           stackChanAudioSockets.add(ws);
           log(`audio connected ${ws.data.deviceId} session=${ws.data.sessionId}`);
@@ -3167,6 +3239,7 @@ if (httpServerEnabled) {
         }, 500);
       },
       async message(ws, message) {
+        if (!socketOwners.current(ws)) return;
         if (ws.data.kind === "audio") {
           return;
         }
@@ -3261,6 +3334,7 @@ if (httpServerEnabled) {
         }
       },
       close(ws, code, reason) {
+        socketOwners.release(ws);
         if (ws.data.kind === "audio") {
           stackChanAudioSockets.delete(ws);
           log(`audio disconnected ${ws.data.deviceId} code=${code} reason=${reason}`);
@@ -3279,8 +3353,9 @@ if (httpServerEnabled) {
       },
     },
   });
+  relayServers.push(listener);
 }
-
+if (httpServerEnabled) serveRelay(host, port);
 const transport = new StdioServerTransport();
 loadUpstreamConfigs();
 await startEmbeddedMqttBroker();
@@ -3326,6 +3401,8 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => 
   relayStopping = true;
   if (developmentPoll) clearInterval(developmentPoll);
   turns.close(); codex?.close();
+  socketOwners.close();
+  for (const listener of relayServers) void listener.stop(true);
   for (const ws of [...stackChanSockets, ...stackChanAudioSockets]) ws.close();
   mqttClient?.end(true);
   void secureBroker?.close().finally(() => process.exit(0));
