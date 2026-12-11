@@ -1,4 +1,5 @@
 #include "app_nukoevi.h"
+#include "development_control.h"
 #include <apps/common/common.h>
 #include <apps/app_setup/app_setup.h>
 #include <assets/assets.h>
@@ -55,6 +56,10 @@ static lv_obj_t* _battery_panel = nullptr;
 static lv_obj_t* _battery_label = nullptr;
 static lv_obj_t* _controls_scrim = nullptr;
 static lv_obj_t* _controls_modal = nullptr;
+static lv_obj_t* _connection_scrim      = nullptr;
+static lv_obj_t* _connection_status     = nullptr;
+static bool _connection_is_development  = false;
+static bool _development_status_pending = false;
 static lv_obj_t* _brightness_label = nullptr;
 static lv_obj_t* _brightness_slider = nullptr;
 static lv_obj_t* _volume_label = nullptr;
@@ -85,6 +90,7 @@ static bool _espnow_started                   = false;
 static int _espnow_signal_connection          = -1;
 static int _xiaozhi_text_signal_connection    = -1;
 static int _xiaozhi_status_signal_connection  = -1;
+static int _ble_config_signal_connection      = -1;
 static std::mutex _espnow_mutex;
 static std::vector<uint8_t> _espnow_received_data;
 static std::mutex _llm_mutex;
@@ -250,6 +256,8 @@ static void begin_evictl_camera_task();
 static bool is_mqtt_output_connected();
 static void publish_mqtt_input(const std::string& text, const char* role = nullptr);
 static bool publish_mqtt_state(const char* event_type, const std::string& text, const char* role = nullptr);
+static void update_caption_text(const std::string& text);
+static void show_connection_modal(bool development);
 
 static bool is_valid_nukoevi_image(const lv_image_dsc_t* image)
 {
@@ -1116,10 +1124,122 @@ static void hide_controls_modal()
     }
 }
 
-static void open_setup_wifi()
+static void hide_connection_modal()
 {
-    mclog::tagInfo("NUKOEVI", "open Wi-Fi setup requested");
-    _open_wifi_setup_requested = true;
+    if (_connection_scrim) lv_obj_add_flag(_connection_scrim, LV_OBJ_FLAG_HIDDEN);
+}
+
+static lv_obj_t* connection_button(lv_obj_t* parent, const char* text, int x, int y, lv_event_cb_t callback)
+{
+    auto button = lv_obj_create(parent);
+    set_button_style(button, 0xFFF4E6, 0x2B1710);
+    lv_obj_set_size(button, 132, 34);
+    lv_obj_align(button, LV_ALIGN_TOP_LEFT, x, y);
+    lv_obj_set_style_text_font(button, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_add_event_cb(button, callback, LV_EVENT_CLICKED, nullptr);
+    auto label = lv_label_create(button);
+    lv_label_set_text(label, text);
+    lv_obj_center(label);
+    return button;
+}
+
+static void show_connection_modal(bool development)
+{
+    hide_controls_modal();
+    if (_connection_scrim) lv_obj_delete(_connection_scrim);
+    _connection_is_development  = development;
+    _development_status_pending = false;
+    _connection_scrim           = lv_obj_create(lv_screen_active());
+    lv_obj_set_size(_connection_scrim, 320, 240);
+    lv_obj_center(_connection_scrim);
+    lv_obj_set_style_bg_color(_connection_scrim, lv_color_hex(0x2B1710), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(_connection_scrim, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(_connection_scrim, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(_connection_scrim, 0, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_connection_scrim, lv_color_hex(0xFFF4E6), LV_PART_MAIN);
+    lv_obj_set_style_text_font(_connection_scrim, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_clear_flag(_connection_scrim, LV_OBJ_FLAG_SCROLLABLE);
+
+    auto title = lv_label_create(_connection_scrim);
+    lv_label_set_text(title, development ? "App development" : "Wi-Fi status");
+    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 18, 14);
+    _connection_status = lv_label_create(_connection_scrim);
+    lv_obj_set_style_text_font(_connection_status, &font_puhui_14_1, LV_PART_MAIN);
+    lv_obj_set_size(_connection_status, 284, 100);
+    lv_label_set_long_mode(_connection_status, LV_LABEL_LONG_WRAP);
+    lv_obj_align(_connection_status, LV_ALIGN_TOP_LEFT, 18, 42);
+    if (development) {
+        lv_label_set_text(_connection_status, "Checking development service...");
+        _development_status_pending = !development_control::request(development_control::Action::Status);
+        connection_button(_connection_scrim, "Next voice: Dev", 18, 150, [](lv_event_t*) {
+            if (!development_control::request(development_control::Action::Arm))
+                lv_label_set_text(_connection_status, "Please wait for the previous request.");
+        });
+        connection_button(_connection_scrim, "Stop job", 170, 150, [](lv_event_t*) {
+            if (!development_control::request(development_control::Action::Cancel))
+                lv_label_set_text(_connection_status, "Please wait, then press Stop job again.");
+        });
+        connection_button(_connection_scrim, "Refresh", 18, 195,
+                          [](lv_event_t*) { development_control::request(development_control::Action::Status); });
+    } else {
+        const bool connected     = GetHAL().getWifiStatus() != WifiStatus::None;
+        const std::string status = connected
+                                       ? "Connected\n" + GetHAL().getWifiSsid() + "\nIP: " + GetHAL().getWifiIpAddress()
+                                       : "Not connected\nUse Change Wi-Fi to set up a network.";
+        lv_label_set_text(_connection_status, status.c_str());
+        connection_button(_connection_scrim, "Change Wi-Fi", 18, 150,
+                          [](lv_event_t*) { _open_wifi_setup_requested = true; });
+        connection_button(_connection_scrim, "Development", 170, 150, [](lv_event_t*) { show_connection_modal(true); });
+        connection_button(_connection_scrim, "Refresh", 18, 195, [](lv_event_t*) { show_connection_modal(false); });
+    }
+    connection_button(_connection_scrim, "Back to voice", 170, 195, [](lv_event_t*) {
+        if (_connection_is_development && development_control::busy()) {
+            // Leaving while arm is in flight must not arm a later voice turn.
+            development_control::close();
+            development_control::open();
+        }
+        _development_status_pending = false;
+        hide_connection_modal();
+    });
+    lv_obj_move_foreground(_connection_scrim);
+}
+
+static void update_development_control()
+{
+    development_control::poll();
+    if (_development_status_pending && !development_control::busy())
+        _development_status_pending = !development_control::request(development_control::Action::Status);
+    development_control::Result result;
+    if (!development_control::takeResult(result)) return;
+    const char* text = "Development service unavailable.";
+    switch (result) {
+        case development_control::Result::Checking:
+            text = "Checking...";
+            break;
+        case development_control::Result::Ready:
+            text = "Ready. Select Next voice: Dev, then hold the microphone and describe your app.";
+            break;
+        case development_control::Result::Armed:
+            text = "The next voice request will start development (within 60 seconds).";
+            hide_connection_modal();
+            update_caption_text("次の発話でアプリ開発を依頼できます");
+            break;
+        case development_control::Result::AwaitingVoice:
+            text = "The next voice request starts development. Press Stop job to cancel the reservation.";
+            break;
+        case development_control::Result::Busy:
+            text = "A development job is running. You can keep talking or stop the job.";
+            break;
+        case development_control::Result::NotReady:
+            text = "Development setup is required on the Raspberry Pi. Voice chat is available.";
+            break;
+        case development_control::Result::Cancelled:
+            text = "Stop requested. Cleanup must finish before another job can start.";
+            break;
+        case development_control::Result::Unavailable:
+            break;
+    }
+    if (_connection_status && _connection_is_development) lv_label_set_text(_connection_status, text);
 }
 
 static void open_home()
@@ -1331,7 +1451,7 @@ static void create_top_controls()
     lv_obj_set_style_text_font(_camera_label, &font_awesome_30_4, LV_PART_MAIN);
 
     create_control_button(&_wifi_button, &_wifi_label, LV_ALIGN_TOP_LEFT, _top_mark_x_wifi, _top_mark_y, LV_SYMBOL_WIFI,
-                          [](lv_event_t*) { open_setup_wifi(); });
+                          [](lv_event_t*) { show_connection_modal(false); });
 
     create_control_button(&_home_button, &_home_label, LV_ALIGN_TOP_LEFT, _top_mark_x_home, _top_mark_y,
                           FONT_AWESOME_HOUSE,
@@ -1538,6 +1658,10 @@ static void set_mic_button_state_requested(MicButtonState state)
 
 static void begin_xiaozhi_voice_input()
 {
+    if (development_control::busy()) {
+        update_llm_status("開発操作を確認中です");
+        return;
+    }
     const auto now = GetHAL().millis();
     if (_mic_button_event_at != 0 && now - _mic_button_event_at < 300) {
         return;
@@ -2576,6 +2700,7 @@ void AppNukoevi::onCreate()
 void AppNukoevi::onOpen()
 {
     mclog::tagInfo(getAppInfo().name, "on open");
+    development_control::open();
     GetHAL().setBackLightBrightness(_nukoevi_backlight_brightness, false);
     GetHAL().setSpeakerVolume(_nukoevi_volume, false);
     if (_espnow_signal_connection < 0) {
@@ -2692,7 +2817,7 @@ void AppNukoevi::onOpen()
     }
     _head_pet_receives = true;
 
-    GetHAL().onBleConfigData.connect([](const char* data) {
+    _ble_config_signal_connection = GetHAL().onBleConfigData.connect([](const char* data) {
         ArduinoJson::JsonDocument doc;
         auto error = ArduinoJson::deserializeJson(doc, data);
         if (error) {
@@ -2817,6 +2942,7 @@ void AppNukoevi::onRunning()
 
     LvglLockGuard lock;
     view::update_home_indicator();
+    update_development_control();
     handle_espnow_remote_motion();
     handle_head_pet_motion();
     GetStackChan().update();
@@ -2901,6 +3027,8 @@ void AppNukoevi::onRunning()
 void AppNukoevi::onClose()
 {
     mclog::tagInfo(getAppInfo().name, "on close");
+    development_control::close();
+    request_xiaozhi_stop_listening("screen_close");
 
     LvglLockGuard lock;
 
@@ -2919,8 +3047,15 @@ void AppNukoevi::onClose()
         std::lock_guard<std::mutex> lock(_espnow_mutex);
         _espnow_received_data.clear();
     }
-    GetHAL().onBleConfigData.clear();
+    if (_ble_config_signal_connection >= 0) {
+        GetHAL().onBleConfigData.disconnect(_ble_config_signal_connection);
+        _ble_config_signal_connection = -1;
+    }
     hide_controls_modal();
+    if (_connection_scrim && lv_obj_is_valid(_connection_scrim)) lv_obj_delete(_connection_scrim);
+    _connection_scrim           = nullptr;
+    _connection_status          = nullptr;
+    _development_status_pending = false;
     if (_controls_scrim && lv_obj_is_valid(_controls_scrim)) {
         lv_obj_delete(_controls_scrim);
     }

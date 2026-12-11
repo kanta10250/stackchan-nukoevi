@@ -12,6 +12,8 @@ import { Aedes } from "aedes";
 import mqtt from "mqtt";
 import type { ServerWebSocket } from "bun";
 import { CodexAssistant } from "./codex-assistant";
+import { DevelopmentClient, DevelopmentClientError } from "./development-client";
+import { DevelopmentBridge } from "./development-bridge";
 import { synthesizeOpenJtalk } from "./open-jtalk";
 import { TurnCoordinator, type TurnToken } from "./turn-coordinator";
 import { RelaySecurity } from "./relay-security";
@@ -159,6 +161,10 @@ if (codexMode && (!deviceIp || !deviceToken || !adminToken))
   throw new Error("Codex mode requires STACKCHAN_DEVICE_IP, STACKCHAN_DEVICE_TOKEN and STACKCHAN_ADMIN_TOKEN");
 const security = new RelaySecurity(deviceIp, deviceToken, adminToken);
 const turns = new TurnCoordinator();
+const development = codexMode && process.env.STACKCHAN_DEVELOPMENT_URL
+  ? new DevelopmentBridge(new DevelopmentClient(process.env.STACKCHAN_DEVELOPMENT_URL,
+    process.env.STACKCHAN_DEVELOPMENT_TOKEN ?? "", process.env.STACKCHAN_DEVELOPMENT_PROJECT ?? "web-app"))
+  : undefined;
 const codex = codexMode ? new CodexAssistant({
   stateDir: process.env.STACKCHAN_CODEX_STATE_DIR ?? `${homedir()}/.local/state/stackchan-codex-conversation`,
   timeoutMs: assistantTimeoutMs,
@@ -2305,7 +2311,10 @@ async function askClaude(
   const token = socket?.data.turn ?? turns.begin({ deviceId, sessionId, connectionId: randomUUID() });
   const id = token.requestId;
   const outcome = await turns.run(token, assistantTimeoutMs, async (signal) => {
-    if (codex) return { text: await codex.reply(text, undefined, signal), speechHandled: false };
+    if (codex) {
+      const developmentReply = await development?.speech(id, deviceId, text);
+      return { text: developmentReply ?? await codex.reply(text, undefined, signal), speechHandled: false };
+    }
     return new Promise<ClaudeReply>((resolve) => {
       const cancel = () => { pending.delete(id); resolve({ text: "", speechHandled: true, cancelled: true }); };
       signal.addEventListener("abort", cancel, { once: true });
@@ -2567,9 +2576,9 @@ class UpstreamConnection {
         };
         const token = this.local.data.turn;
         void askClaude(transcript, this.local, this.local.data.sessionId, this.local.data.deviceId)
-          .then((reply) => {
+          .then(async (reply) => {
             if (!reply.cancelled && turns.current(token) && !reply.speechHandled)
-              void sendStackChanAssistantSafe(this.local, reply.text, token.requestId);
+              await sendStackChanAssistantSafe(this.local, reply.text, token.requestId);
           })
           .catch((err) => {
             log(`failed to deliver StackChan STT to Claude: ${err}`);
@@ -2934,11 +2943,30 @@ if (httpServerEnabled) {
       if (codexMode && !security.authorize(req, server.requestIP(req)?.address ?? ""))
         return new Response("unauthorized", { status: 401 });
       if (codexMode && url.pathname.startsWith("/debug/")) return new Response("disabled", { status: 404 });
+      if (url.pathname === "/device/development") {
+        if (!codexMode || !development) return Response.json({ error: "not_ready" }, { status: 503 });
+        try {
+          let action: "arm" | "disarm" | "cancel" | "status" = "status";
+          if (req.method === "POST") {
+            const bytes = await req.arrayBuffer();
+            if (bytes.byteLength > 512) return Response.json({ error: "too_large" }, { status: 413 });
+            action = z.object({ action: z.enum(["arm", "disarm", "cancel"]) }).strict()
+              .parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))).action;
+          } else if (req.method !== "GET") return new Response("method not allowed", { status: 405 });
+          const result = await development.control(action, req.headers.get("device-id") ?? "");
+          return Response.json(result, { headers: { "Cache-Control": "no-store" } });
+        } catch (error) {
+          const code = error instanceof DevelopmentClientError ? error.code : "invalid_request";
+          return Response.json({ error: code }, { status: code === "busy" ? 409
+            : ["not_ready", "unavailable", "invalid_response"].includes(code) ? 503 : 400 });
+        }
+      }
       if (codexMode && url.pathname === "/health") {
         const last = recentMqttAudioPublishes.at(-1);
         return Response.json({ agentTransport: "codex",
           codex: { ready: codex?.status().ready, busy: codex?.status().busy, model: codex?.status().model },
           clients: stackChanSockets.size,
+          mqtt: { deviceConnections: secureBroker?.deviceIds().length ?? 0 },
           audio: { provider: irodoriTtsProvider, clients: stackChanAudioSockets.size,
             queued: pendingMqttAssistantAudio.length, sending: mqttAssistantAudioSending,
             last: last ? { generated: Boolean(last.synthesisFinishedAt), frames: last.total,
@@ -3257,11 +3285,46 @@ const transport = new StdioServerTransport();
 loadUpstreamConfigs();
 await startEmbeddedMqttBroker();
 void ensureMqtt();
+let relayStopping = false;
+let developmentPolling = false;
+let developmentPollErrorAt = 0;
+const developmentPoll = development ? setInterval(() => {
+  if (developmentPolling || relayStopping) return;
+  developmentPolling = true;
+  void development.completions(async (deviceId, text) => {
+    const socket = Array.from(stackChanSockets).find((ws) => sameDeviceId(ws.data.deviceId, deviceId));
+    if (relayStopping || xiaozhiListening || mqttAssistantAudioSending || assistantSpeechSending ||
+        pendingMqttAssistantAudio.length || codex?.status().busy || turns.pending(deviceId) ||
+        (socket?.data.turn && socket.data.upstream)) return false;
+    const mqttOnline = secureBroker ? secureBroker.deviceIds().some((id) => sameDeviceId(id, deviceId))
+      : Array.from(mqttBrokerClients).some((id) =>
+        id.startsWith("nukoevi-stackchan-") && sameDeviceId(id.slice("nukoevi-stackchan-".length), deviceId));
+    if (!socket && !mqttOnline) return false;
+    const identity = { deviceId: socket?.data.deviceId ?? deviceId,
+      sessionId: socket?.data.sessionId ?? "development-" + randomUUID(), connectionId: "development-" + randomUUID() };
+    const token = turns.begin(identity);
+    const outcome = await turns.run(token, assistantTimeoutMs, async () => ({ text, speechHandled: false }));
+    if (relayStopping || !turns.current(token) || outcome.kind !== "reply") return false;
+    const event = mqttEvent("output.text", text, { correlation_id: token.requestId, source: "stackchan-relay",
+      target: "stackchan", device_id: token.deviceId, session_id: token.sessionId });
+    rememberLocalOutput(event);
+    await publishMqttOutput(event);
+    if (relayStopping || !turns.current(token)) return false;
+    await speakStackChanAssistant(text, false, { requestId: token.requestId });
+    return turns.current(token);
+  }).catch(() => {
+    if (Date.now() - developmentPollErrorAt > 60000) {
+      developmentPollErrorAt = Date.now(); log("Development status unavailable; content omitted");
+    }
+  }).finally(() => { developmentPolling = false; });
+}, 2000) : undefined;
 if (directMcpChannel) {
   await mcp.connect(transport);
 }
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => {
+  relayStopping = true;
+  if (developmentPoll) clearInterval(developmentPoll);
   turns.close(); codex?.close();
   for (const ws of [...stackChanSockets, ...stackChanAudioSockets]) ws.close();
   mqttClient?.end(true);

@@ -37,6 +37,12 @@ export class EmbeddedMqttBroker {
     };
   }
 
+  deviceIds() {
+    return Array.from(this.clients).filter((id) => id.startsWith("nukoevi-stackchan-"))
+      .map((id) => id.slice("nukoevi-stackchan-".length).replace(/[:-]/g, "").toLowerCase())
+      .filter((id) => /^[0-9a-f]{12}$/.test(id));
+  }
+
   private record(event: Omit<MqttBrokerEvent, "ts">) {
     this.events.push({ ...event, ts: new Date().toISOString() });
     if (this.events.length > 40) this.events.shift();
