@@ -25,6 +25,7 @@ import { writePrivate } from "./private-state";
 import { z } from "zod";
 import { GoogleCalendar } from "./google-calendar";
 import { CalendarBridge } from "./calendar-bridge";
+import { RemoteRelay } from "./remote-relay";
 import { SocketOwners } from "./socket-owners";
 import { boundedJson } from "./bounded-json";
 
@@ -170,6 +171,15 @@ if (codexMode && (!deviceIp || !deviceToken || !adminToken))
 const security = new RelaySecurity(deviceIp, deviceToken, adminToken);
 const turns = new TurnCoordinator();
 const socketOwners = new SocketOwners<ServerWebSocket<StackChanConnection>>();
+const remoteEvents = new Set<ServerWebSocket<StackChanConnection>>();
+const remoteDeviceToken = process.env.STACKCHAN_REMOTE_DEVICE_TOKEN ?? "";
+if (codexMode && process.env.STACKCHAN_REMOTE_ENABLED === "1" &&
+    [deviceToken, adminToken, process.env.STACKCHAN_DEVELOPMENT_TOKEN].includes(remoteDeviceToken))
+  throw new Error("Remote, LAN, admin and development credentials must differ");
+const remoteRelay = codexMode && process.env.STACKCHAN_REMOTE_ENABLED === "1" ? new RemoteRelay({
+  origin: process.env.STACKCHAN_REMOTE_ORIGIN ?? "", deviceId: process.env.STACKCHAN_REMOTE_DEVICE_ID ?? "",
+  token: remoteDeviceToken, topicPrefix: mqttTopicPrefix,
+}) : undefined;
 const calendarEnabled = codexMode && process.env.STACKCHAN_CALENDAR_ENABLED === "1";
 const calendar = calendarEnabled ? new CalendarBridge(new GoogleCalendar({
   credentialsPath: process.env.STACKCHAN_GOOGLE_CALENDAR_CREDENTIALS ?? `${homedir()}/.config/stackchan/google-calendar.json`,
@@ -217,7 +227,7 @@ type StackChanRequest = {
 };
 
 type StackChanConnection = {
-  kind: "xiaozhi" | "audio";
+  kind: "xiaozhi" | "audio" | "events";
   sessionId: string;
   deviceId: string;
   clientId: string;
@@ -850,6 +860,10 @@ async function publishMqttOutput(event: NukoeviMqttEvent, audioReady = false) {
   const output = synchronizeSpeechCaption() && !audioReady && event.type === "output.text"
     ? { ...event, type: "audio.prepare", text: "..." } : event;
   await publishMqtt(mqttOutputTopic, output);
+  if (remoteRelay) for (const peer of remoteEvents) {
+    if (socketOwners.current(peer) && remoteRelay.output(output, peer))
+      peer.send(JSON.stringify({ topic: mqttOutputTopic, payload: JSON.stringify(output) }));
+  }
   if (output.type === "output.text" && output.correlation_id && canOutput(output.correlation_id))
     calendar?.offered(output.correlation_id);
 }
@@ -2261,12 +2275,12 @@ function parseUpstreamConfig(json: Record<string, unknown>): UpstreamConfig | un
   return { url, token, version };
 }
 
-function localOtaResponse(upstream: Record<string, unknown>, version: number) {
+function localOtaResponse(upstream: Record<string, unknown>, version: number, remote = false) {
   const response: Record<string, unknown> = {
     ...upstream,
     websocket: {
-      url: `ws://${publicHost}:${port}/xiaozhi`,
-      token: codexMode ? deviceToken : "",
+      url: remote && remoteRelay ? remoteRelay.websocket("/xiaozhi") : `ws://${publicHost}:${port}/xiaozhi`,
+      token: codexMode ? remote ? remoteDeviceToken : deviceToken : "",
       version,
     },
   };
@@ -2275,11 +2289,11 @@ function localOtaResponse(upstream: Record<string, unknown>, version: number) {
   return response;
 }
 
-function cachedLocalOtaResponse(req: Request) {
+function cachedLocalOtaResponse(req: Request, remote = false) {
   const key = deviceKey(req);
   const config = upstreamConfigs.get(key) ?? upstreamConfigs.get("stackchan");
   if (!config) return undefined;
-  return localOtaResponse({}, config.version);
+  return localOtaResponse({}, config.version, remote);
 }
 
 async function emitClaudeCodeChannel(text: string, meta: Record<string, string>) {
@@ -3014,7 +3028,7 @@ setTimeout(() => {
 }, 0);
 
 const relayServers: ReturnType<typeof Bun.serve<StackChanConnection>>[] = [];
-function serveRelay(bindHost: string, bindPort: number) {
+function serveRelay(lane: "lan" | "remote", bindHost: string, bindPort: number) {
   const listener = Bun.serve<StackChanConnection>({
     hostname: bindHost,
     port: bindPort,
@@ -3022,7 +3036,7 @@ function serveRelay(bindHost: string, bindPort: number) {
     async fetch(req, server) {
       const url = new URL(req.url);
       const address = server.requestIP(req)?.address ?? "";
-      if (codexMode && !security.authorize(req, address))
+      if (lane === "remote" ? !remoteRelay?.authorize(req, address) : codexMode && !security.authorize(req, address))
         return new Response("unauthorized", { status: 401 });
       if (codexMode && url.pathname.startsWith("/debug/")) return new Response("disabled", { status: 404 });
       if (url.pathname === "/device/development") {
@@ -3048,6 +3062,7 @@ function serveRelay(bindHost: string, bindPort: number) {
         const latestTurn = recentTurnTraces.at(-1);
         return Response.json({ agentTransport: "codex",
           calendar: { available: true, enabled: calendarEnabled },
+          remote: { available: true, enabled: Boolean(remoteRelay), connections: remoteEvents.size },
           codex: { ready: codex?.status().ready, busy: codex?.status().busy, model: codex?.status().model },
           clients: stackChanSockets.size,
           mqtt: { deviceConnections: secureBroker?.deviceIds().length ?? 0 },
@@ -3177,17 +3192,17 @@ function serveRelay(bindHost: string, bindPort: number) {
           const upstream = await fetchUpstreamOta(req);
           const config = parseUpstreamConfig(upstream);
           if (!config) {
-            return Response.json(cachedLocalOtaResponse(req) ?? upstream);
+            return Response.json(cachedLocalOtaResponse(req, lane === "remote") ?? upstream);
           }
           const key = deviceKey(req);
           upstreamConfigs.set(key, config);
           upstreamConfigs.set("stackchan", config);
           saveUpstreamConfigs();
           log(`ota proxy: ${key} -> ${config.url}`);
-          return Response.json(localOtaResponse(upstream, config.version));
+          return Response.json(localOtaResponse(upstream, config.version, lane === "remote"));
         } catch (err) {
           log(`ota proxy failed: ${err}`);
-          const cached = cachedLocalOtaResponse(req);
+          const cached = cachedLocalOtaResponse(req, lane === "remote");
           if (cached) {
             return Response.json(cached);
           }
@@ -3203,6 +3218,10 @@ function serveRelay(bindHost: string, bindPort: number) {
       if (url.pathname === "/debug/stackchan/voice-turn" && req.method === "POST") {
         return await handleDebugStackChanVoiceTurn(req);
       }
+      if (lane === "remote" && url.pathname === "/device/events" && server.upgrade(req, { data: {
+        kind: "events", sessionId: randomUUID(), deviceId: req.headers.get("device-id")!,
+        clientId: req.headers.get("client-id") ?? "remote-device", protocolVersion: "1",
+      } })) return undefined;
       if (
         url.pathname === "/xiaozhi" &&
         server.upgrade(req, {
@@ -3240,6 +3259,7 @@ function serveRelay(bindHost: string, bindPort: number) {
       open(ws) {
         ws.data.connectionId = randomUUID();
         socketOwners.claim(ws);
+        if (ws.data.kind === "events") { remoteEvents.add(ws); return; }
         if (ws.data.kind === "audio") {
           stackChanAudioSockets.add(ws);
           log(`audio connected ${ws.data.deviceId} session=${ws.data.sessionId}`);
@@ -3258,6 +3278,15 @@ function serveRelay(bindHost: string, bindPort: number) {
       },
       async message(ws, message) {
         if (!socketOwners.current(ws)) return;
+        if (ws.data.kind === "events") {
+          try {
+            if (!remoteRelay || typeof message !== "string") throw new Error("Invalid remote frame");
+            const { topic, event } = remoteRelay.input(message);
+            // This is the existing legacy notification lane, never a second Codex input.
+            if (topic === mqttStateTopic) await publishMqtt(topic, { ...event, source: "stackchan" });
+          } catch { ws.close(1008, "Invalid device event"); }
+          return;
+        }
         if (ws.data.kind === "audio") {
           return;
         }
@@ -3353,6 +3382,7 @@ function serveRelay(bindHost: string, bindPort: number) {
       },
       close(ws, code, reason) {
         socketOwners.release(ws);
+        if (ws.data.kind === "events") { remoteEvents.delete(ws); return; }
         if (ws.data.kind === "audio") {
           stackChanAudioSockets.delete(ws);
           log(`audio disconnected ${ws.data.deviceId} code=${code} reason=${reason}`);
@@ -3374,7 +3404,14 @@ function serveRelay(bindHost: string, bindPort: number) {
   });
   relayServers.push(listener);
 }
-if (httpServerEnabled) serveRelay(host, port);
+if (httpServerEnabled) serveRelay("lan", host, port);
+if (remoteRelay) {
+  const remotePort = Number(process.env.STACKCHAN_REMOTE_PORT ?? "18082");
+  if (!Number.isInteger(remotePort) || remotePort < 1024 || remotePort > 65535 || remotePort === port)
+    throw new Error("Remote ingress must use a separate loopback port");
+  serveRelay("remote", "127.0.0.1", remotePort);
+}
+
 const transport = new StdioServerTransport();
 loadUpstreamConfigs();
 await startEmbeddedMqttBroker();

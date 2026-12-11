@@ -30,6 +30,16 @@ config NUKOEVI_RELAY_TOKEN
     string "Nukoevi device token (private sdkconfig only)"
     default ""
 
+config NUKOEVI_REMOTE_RELAY
+    bool "Use authenticated HTTPS/WSS relay outside the LAN"
+    default n
+    help
+        Requires NUKOEVI_RELAY_BASE_URL to contain the remote HTTPS origin.
+        Set NUKOEVI_RELAY_TOKEN to the gateway's separate remote device token,
+        not the LAN MQTT token or an administrator/development credential.
+        The existing Wi-Fi and audio services are reused. Device credentials
+        stay in the private sdkconfig and are never accepted from voice input.
+
 config NUKOEVI_EXTERNAL_LED_LEFT_GPIO
     int "Nukoevi left external LED PWM GPIO"
     default 9

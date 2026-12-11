@@ -25,6 +25,8 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include "hal/utils/relay_events.h"
+#include "hal/utils/relay_endpoint.h"
 #include <atomic>
 #include <queue>
 #include <smooth_lvgl.hpp>
@@ -226,7 +228,12 @@ static constexpr const char* _mqtt_output_broker_host = CONFIG_NUKOEVI_RELAY_HOS
 static constexpr int _mqtt_output_broker_port = 18883;
 static constexpr const char* _audio_ws_host = _mqtt_output_broker_host;
 static constexpr int _audio_ws_port = 18080;
+#ifdef CONFIG_NUKOEVI_REMOTE_RELAY
+// ESP-IDF task stack sizes are bytes. TLS handshakes need more stack than TCP.
+static constexpr uint32_t _relay_connect_stack_size = 8192;
+#else
 static constexpr uint32_t _relay_connect_stack_size = 4096;
+#endif
 static constexpr const char* _mqtt_input_topic = "nukoevi/input/text";
 static constexpr const char* _mqtt_output_topic = "nukoevi/output/text";
 static constexpr const char* _mqtt_output_audio_topic = "nukoevi/output/audio/opus";
@@ -824,7 +831,9 @@ static void publish_mqtt_input(const std::string& text, const char* role)
 
     std::string payload;
     ArduinoJson::serializeJson(doc, payload);
+#ifndef CONFIG_NUKOEVI_REMOTE_RELAY
     enqueue_relay_publication(_mqtt_input_topic, std::move(payload), 1);
+#endif
     publish_mqtt_state("mqtt.input.published", text, role);
 }
 
@@ -938,7 +947,11 @@ static void connect_audio_ws_receiver(uint32_t generation)
     }
 
     const std::string url =
+#ifdef CONFIG_NUKOEVI_REMOTE_RELAY
+        relay_endpoint::websocket(CONFIG_NUKOEVI_RELAY_BASE_URL, "/audio");
+#else
         fmt::format("ws://{}:{}/audio", _audio_ws_host, _audio_ws_port);
+#endif
     if (!url.empty() && ws->Connect(url.c_str())) {
         std::unique_ptr<WebSocket> obsolete;
         {
@@ -1051,7 +1064,12 @@ static void ensure_mqtt_output_receiver()
         return;
     }
 
+#ifdef CONFIG_NUKOEVI_REMOTE_RELAY
+    _mqtt_output_client = std::make_unique<RelayEvents>(network, CONFIG_NUKOEVI_RELAY_BASE_URL,
+                                                      GetHAL().getFactoryMacString());
+#else
     _mqtt_output_client = network->CreateMqtt(2);
+#endif
     if (!_mqtt_output_client) {
         mclog::tagWarn("NUKOEVI", "MQTT output receiver create failed");
         return;
