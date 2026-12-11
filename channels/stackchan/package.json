@@ -18,7 +18,7 @@
   "overrides": {
     "@hono/node-server": "^2.1.8",
     "hono": "^4.13.18",
-    "cross-spawn": "7.1.0",
+    "cross-spawn": "7.1.1",
     "ws": "8.23.0"
   },
   "devDependencies": {
