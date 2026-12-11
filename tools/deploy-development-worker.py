@@ -24,9 +24,17 @@ def write(path, content, mode=0o644):
         raise RuntimeError('Refusing linked deployment file')
     temporary = path.with_name('.' + path.name + '-' + secrets.token_hex(8))
     try:
-        temporary.write_text(content)
-        temporary.chmod(mode)
+        with temporary.open('w') as stream:
+            stream.write(content)
+            stream.flush()
+            temporary.chmod(mode)
+            os.fsync(stream.fileno())
         os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -158,7 +166,7 @@ if CONNECT_RELAY:
         for attempt in range(30):
             try:
                 health = json.load(urllib.request.urlopen(request, timeout=2))
-                healthy = health.get('agentTransport') == 'codex' and health.get('audio', {}).get('provider') == 'open-jtalk'
+                healthy = health.get('agentTransport') == 'codex' and health.get('audio', {}).get('provider') in ['open-jtalk', 'voicevox']
                 if healthy:
                     break
             except (OSError, ValueError):
@@ -274,7 +282,8 @@ def main():
             import hashlib
             names = ['server.ts', 'codex-assistant.ts', 'codex-policy.ts', 'turn-coordinator.ts',
                      'child-command.ts', 'relay-security.ts', 'mqtt-broker.ts', 'development-client.ts',
-                     'development-bridge.ts', 'development-jobs.ts']
+                     'development-bridge.ts', 'development-jobs.ts', 'voicevox.ts', 'opus-stream.ts',
+                     'bounded-json.ts', 'audio-format.ts', 'device-identity.ts', 'socket-owners.ts', 'private-state.ts']
             payload['relay'] = {name: (CHANNEL / name).read_text() for name in names}
             payload['baseline'] = {}
             for name in names:
@@ -282,6 +291,7 @@ def main():
                 payload['baseline'][name] = hashlib.sha256(previous.stdout).hexdigest() if previous.returncode == 0 else None
         source = 'payload = ' + repr(payload) + '\nENABLE = ' + repr(args.enable) + '\nCONNECT_RELAY = ' + repr(args.connect_relay) + '\n' + REMOTE
         subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
+                        '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
                         '-o', 'HostKeyAlias=stackchan-server.local', '-o', 'StrictHostKeyChecking=yes',
                         'kanchan@' + args.host, 'sudo', '-n', 'python3', '-'], input=source, text=True, check=True)
 

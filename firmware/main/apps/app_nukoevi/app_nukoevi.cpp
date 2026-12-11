@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <atomic>
 #include <queue>
 #include <smooth_lvgl.hpp>
 #include <string>
@@ -177,11 +178,23 @@ static bool _xiaozhi_release_pending_after_start = false;
 static std::unique_ptr<Mqtt> _mqtt_output_client;
 static std::mutex _mqtt_output_mutex;
 static std::queue<std::string> _mqtt_output_messages;
-static bool _mqtt_output_connecting = false;
-static bool _mqtt_output_connected = false;
+struct RelayPublication { std::string topic; std::string payload; int qos; uint32_t generation; };
+static std::mutex _relay_outbox_mutex;
+static std::queue<RelayPublication> _relay_outbox;
+static size_t _relay_outbox_bytes = 0;
+// Bound callback work and memory while the network is slow or disconnected.
+static constexpr size_t _relay_outbox_message_limit = 32;
+static constexpr size_t _relay_payload_limit_bytes = 24000;
+static constexpr size_t _relay_outbox_limit_bytes = 64 * 1024;
+static constexpr int _relay_publish_batch_limit = 8;
+static std::atomic<uint32_t> _mqtt_output_generation{0};
+static std::atomic<bool> _view_open{false};
+static bool _relay_time_sync_started = false;
+static std::atomic<bool> _mqtt_output_connecting{false};
+static std::atomic<bool> _mqtt_output_connected{false};
 static uint32_t _mqtt_output_last_connect_at = 0;
-static uint32_t _mqtt_output_disconnected_at = 0;
-static uint32_t _mqtt_output_last_healthcheck_at = 0;
+static std::atomic<uint32_t> _mqtt_output_disconnected_at{0};
+static std::atomic<uint32_t> _mqtt_output_last_healthcheck_at{0};
 static std::mutex _mqtt_audio_queue_mutex;
 static std::condition_variable _mqtt_audio_queue_cv;
 static std::queue<std::unique_ptr<AudioStreamPacket>> _mqtt_audio_packets;
@@ -193,20 +206,27 @@ static int _mqtt_audio_total = 0;
 static int _mqtt_audio_received = 0;
 static int _mqtt_audio_gaps = 0;
 static std::mutex _audio_ws_mutex;
+static std::atomic<uint32_t> _audio_ws_generation{0};
 static std::unique_ptr<WebSocket> _audio_ws_client;
-static bool _audio_ws_connecting = false;
-static bool _audio_ws_requested = false;
-static bool _audio_ws_close_requested = false;
+static std::atomic<bool> _audio_ws_connecting{false};
+static std::atomic<bool> _audio_ws_requested{false};
+static std::atomic<bool> _audio_ws_close_requested{false};
 static uint32_t _audio_ws_last_connect_at = 0;
 static std::string _audio_ws_audio_id;
 static int _audio_ws_sample_rate = 16000;
 static int _audio_ws_frame_duration = 60;
 static int _audio_ws_total = 0;
 static int _audio_ws_received = 0;
+// Network connection IDs: OTA=0, speech=1, MQTT=2, audio=3, remote events=4.
+static constexpr int _audio_ws_connection_id = 3;
+static constexpr size_t _audio_ws_receive_buffer_bytes = 4096;
+static constexpr uint32_t _audio_ws_retry_interval_ms = 5000;
+static constexpr UBaseType_t _relay_connect_task_priority = 3;
 static constexpr const char* _mqtt_output_broker_host = CONFIG_NUKOEVI_RELAY_HOST;
 static constexpr int _mqtt_output_broker_port = 18883;
 static constexpr const char* _audio_ws_host = _mqtt_output_broker_host;
 static constexpr int _audio_ws_port = 18080;
+static constexpr uint32_t _relay_connect_stack_size = 4096;
 static constexpr const char* _mqtt_input_topic = "nukoevi/input/text";
 static constexpr const char* _mqtt_output_topic = "nukoevi/output/text";
 static constexpr const char* _mqtt_output_audio_topic = "nukoevi/output/audio/opus";
@@ -334,6 +354,7 @@ static bool set_avatar_motion_frame(const lv_image_dsc_t* image, const char* mod
 
 static void enqueue_mqtt_output_payload(const std::string& payload)
 {
+    if (!_view_open) return;
     ArduinoJson::JsonDocument doc;
     auto error = ArduinoJson::deserializeJson(doc, payload);
     if (error) {
@@ -357,7 +378,6 @@ static void enqueue_mqtt_output_payload(const std::string& payload)
     _mqtt_output_messages.emplace(text);
 
     _audio_ws_requested = true;
-    _audio_ws_close_requested = false;
     GetHAL().startXiaozhiBackground();
 }
 
@@ -652,6 +672,8 @@ static void handle_audio_ws_text(const char* data, size_t len)
     }
 
     if (std::strcmp(type, "audio.stop") == 0) {
+        const char* stopped_id = doc["audio_id"] | "";
+        if (_audio_ws_audio_id != stopped_id) return;
         char status[160];
         std::snprintf(status, sizeof(status), "id=%s total=%d received=%d", _audio_ws_audio_id.c_str(),
                       _audio_ws_total, _audio_ws_received);
@@ -692,6 +714,37 @@ static void handle_audio_ws_binary(const char* data, size_t len)
     _audio_ws_received++;
 }
 
+static bool enqueue_relay_publication(const char* topic, std::string payload, int qos)
+{
+    if (payload.size() > _relay_payload_limit_bytes) return false;
+    std::lock_guard<std::mutex> lock(_relay_outbox_mutex);
+    if (_relay_outbox.size() >= _relay_outbox_message_limit ||
+        _relay_outbox_bytes + payload.size() > _relay_outbox_limit_bytes) return false;
+    _relay_outbox_bytes += payload.size();
+    _relay_outbox.push({topic, std::move(payload), qos, _mqtt_output_generation.load()});
+    return true;
+}
+
+static void flush_relay_publications()
+{
+    for (int count = 0; count < _relay_publish_batch_limit; ++count) {
+        RelayPublication publication;
+        {
+            std::lock_guard<std::mutex> lock(_relay_outbox_mutex);
+            if (_relay_outbox.empty()) return;
+            publication = std::move(_relay_outbox.front());
+            _relay_outbox.pop();
+            _relay_outbox_bytes -= publication.payload.size();
+        }
+        if (publication.generation == _mqtt_output_generation && _mqtt_output_client && _mqtt_output_client->IsConnected()) {
+            if (!_mqtt_output_client->Publish(publication.topic, publication.payload, publication.qos)) {
+                _mqtt_output_client->Disconnect();
+                return;
+            }
+        }
+    }
+}
+
 static bool publish_mqtt_state(const char* event_type, const std::string& text, const char* role)
 {
     if (!_mqtt_output_client || !_mqtt_output_client->IsConnected()) {
@@ -710,7 +763,7 @@ static bool publish_mqtt_state(const char* event_type, const std::string& text, 
 
     std::string payload;
     ArduinoJson::serializeJson(doc, payload);
-    return _mqtt_output_client->Publish(_mqtt_state_topic, payload, 0);
+    return enqueue_relay_publication(_mqtt_state_topic, std::move(payload), 0);
 }
 
 static std::string xiaozhi_debug_snapshot(const char* reason)
@@ -771,7 +824,7 @@ static void publish_mqtt_input(const std::string& text, const char* role)
 
     std::string payload;
     ArduinoJson::serializeJson(doc, payload);
-    _mqtt_output_client->Publish(_mqtt_input_topic, payload, 1);
+    enqueue_relay_publication(_mqtt_input_topic, std::move(payload), 1);
     publish_mqtt_state("mqtt.input.published", text, role);
 }
 
@@ -826,28 +879,30 @@ static void handle_mqtt_debug_command(const std::string& payload)
 
 static void close_audio_ws_receiver()
 {
-    std::lock_guard<std::mutex> lock(_audio_ws_mutex);
-    if (_audio_ws_client) {
-        _audio_ws_client->Close();
-        _audio_ws_client.reset();
+    ++_audio_ws_generation;
+    std::unique_ptr<WebSocket> previous;
+    {
+        std::lock_guard<std::mutex> lock(_audio_ws_mutex);
+        previous = std::move(_audio_ws_client);
+        _audio_ws_close_requested = false;
     }
-    _audio_ws_close_requested = false;
+    // Closing can wait for network callbacks. Never hold their ownership lock.
+    if (previous) previous->Close();
 }
 
-static void audio_ws_connect_task(void*)
+static void connect_audio_ws_receiver(uint32_t generation)
 {
+    if (generation != _audio_ws_generation || !_audio_ws_requested || !_view_open) {
+        return;
+    }
     auto network = Board::GetInstance().GetNetwork();
     if (!network) {
-        _audio_ws_connecting = false;
-        vTaskDelete(nullptr);
         return;
     }
 
-    auto ws = network->CreateWebSocket(3);
+    auto ws = network->CreateWebSocket(_audio_ws_connection_id);
     if (!ws) {
         mclog::tagWarn("NUKOEVI", "audio websocket create failed");
-        _audio_ws_connecting = false;
-        vTaskDelete(nullptr);
         return;
     }
 
@@ -856,15 +911,21 @@ static void audio_ws_connect_task(void*)
     ws->SetHeader("Client-Id", device_id.c_str());
     const std::string authorization = std::string("Bearer ") + CONFIG_NUKOEVI_RELAY_TOKEN;
     ws->SetHeader("Authorization", authorization.c_str());
-    ws->SetReceiveBufferSize(4096);
-    ws->OnConnected([]() { publish_mqtt_state("audio.ws.connected", "connected"); });
-    ws->OnDisconnected([]() { publish_mqtt_state("audio.ws.disconnected", "disconnected"); });
-    ws->OnError([](int error) {
+    ws->SetReceiveBufferSize(_audio_ws_receive_buffer_bytes);
+    ws->OnConnected([generation]() {
+        if (generation == _audio_ws_generation) publish_mqtt_state("audio.ws.connected", "connected");
+    });
+    ws->OnDisconnected([generation]() {
+        if (generation == _audio_ws_generation) publish_mqtt_state("audio.ws.disconnected", "disconnected");
+    });
+    ws->OnError([generation](int error) {
+        if (generation != _audio_ws_generation) return;
         char status[64];
         std::snprintf(status, sizeof(status), "error=%d", error);
         publish_mqtt_state("audio.ws.error", status);
     });
-    ws->OnData([](const char* data, size_t len, bool binary) {
+    ws->OnData([generation](const char* data, size_t len, bool binary) {
+        if (generation != _audio_ws_generation) return;
         if (binary) {
             handle_audio_ws_binary(data, len);
             return;
@@ -872,24 +933,36 @@ static void audio_ws_connect_task(void*)
         handle_audio_ws_text(data, len);
     });
 
-    if (!_audio_ws_requested) {
-        _audio_ws_connecting = false;
-        vTaskDelete(nullptr);
+    if (!_audio_ws_requested || !_view_open) {
         return;
     }
 
-    const std::string url = fmt::format("ws://{}:{}/audio", _audio_ws_host, _audio_ws_port);
-    if (ws->Connect(url.c_str())) {
-        std::lock_guard<std::mutex> lock(_audio_ws_mutex);
-        if (_audio_ws_requested) {
-            _audio_ws_client = std::move(ws);
-        } else {
-            ws->Close();
+    const std::string url =
+        fmt::format("ws://{}:{}/audio", _audio_ws_host, _audio_ws_port);
+    if (!url.empty() && ws->Connect(url.c_str())) {
+        std::unique_ptr<WebSocket> obsolete;
+        {
+            std::lock_guard<std::mutex> lock(_audio_ws_mutex);
+            if (_audio_ws_requested && _view_open && generation == _audio_ws_generation) {
+                obsolete = std::move(_audio_ws_client);
+                _audio_ws_client = std::move(ws);
+            }
         }
+        if (obsolete) obsolete->Close();
+        if (ws) ws->Close();
     } else {
         mclog::tagWarn("NUKOEVI", "audio websocket connect failed");
     }
 
+}
+
+static void audio_ws_connect_task(void* parameter)
+{
+    const auto generation = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(parameter));
+    // FreeRTOS deletes a task without unwinding C++ locals. Return from the
+    // connection function first so cancelled/failed sockets release their TLS,
+    // callbacks and event groups before another connection may start.
+    connect_audio_ws_receiver(generation);
     _audio_ws_connecting = false;
     vTaskDelete(nullptr);
 }
@@ -916,13 +989,15 @@ static void ensure_audio_ws_receiver()
     }
 
     const auto now = GetHAL().millis();
-    if (_audio_ws_last_connect_at != 0 && now - _audio_ws_last_connect_at < 5000) {
+    if (_audio_ws_last_connect_at != 0 && now - _audio_ws_last_connect_at < _audio_ws_retry_interval_ms) {
         return;
     }
     _audio_ws_last_connect_at = now;
     _audio_ws_connecting = true;
 
-    if (xTaskCreate(audio_ws_connect_task, "nukoevi_audio_ws", 4096, nullptr, 3, nullptr) != pdPASS) {
+    const auto generation = ++_audio_ws_generation;
+    if (xTaskCreate(audio_ws_connect_task, "nukoevi_audio_ws", _relay_connect_stack_size,
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(generation)), _relay_connect_task_priority, nullptr) != pdPASS) {
         _audio_ws_connecting = false;
         mclog::tagWarn("NUKOEVI", "audio websocket task failed");
     }
@@ -981,24 +1056,28 @@ static void ensure_mqtt_output_receiver()
         mclog::tagWarn("NUKOEVI", "MQTT output receiver create failed");
         return;
     }
-
-    _mqtt_output_client->OnConnected([]() {
+    const auto generation = ++_mqtt_output_generation;
+    auto* receiver = _mqtt_output_client.get();
+    _mqtt_output_client->OnConnected([generation, receiver]() {
+        if (generation != _mqtt_output_generation) return;
         mclog::tagInfo("NUKOEVI", "MQTT output receiver connected");
         _mqtt_output_connected = true;
         _mqtt_output_disconnected_at = 0;
         _mqtt_output_last_healthcheck_at = GetHAL().millis();
-        _mqtt_output_client->Subscribe(_mqtt_output_topic, 0);
-        _mqtt_output_client->Subscribe(_mqtt_output_audio_topic, 1);
-        _mqtt_output_client->Subscribe(_mqtt_debug_topic, 0);
+        receiver->Subscribe(_mqtt_output_topic, 0);
+        receiver->Subscribe(_mqtt_output_audio_topic, 1);
+        receiver->Subscribe(_mqtt_debug_topic, 0);
         publish_mqtt_audio_interrupted();
         publish_mqtt_state("mqtt.connected", "connected");
     });
-    _mqtt_output_client->OnDisconnected([]() {
+    _mqtt_output_client->OnDisconnected([generation]() {
+        if (generation != _mqtt_output_generation) return;
         _mqtt_output_connected = false;
         _mqtt_output_disconnected_at = GetHAL().millis();
         mclog::tagInfo("NUKOEVI", "MQTT output receiver disconnected");
     });
-    _mqtt_output_client->OnMessage([](const std::string& topic, const std::string& payload) {
+    _mqtt_output_client->OnMessage([generation](const std::string& topic, const std::string& payload) {
+        if (generation != _mqtt_output_generation || !_view_open) return;
         if (topic == _mqtt_output_audio_topic) {
             handle_mqtt_audio_payload(payload);
             return;
@@ -1013,7 +1092,8 @@ static void ensure_mqtt_output_receiver()
     });
 
     _mqtt_output_connecting = true;
-    if (xTaskCreate(mqtt_output_connect_task, "nukoevi_mqtt", 4096, nullptr, 3, nullptr) != pdPASS) {
+    if (xTaskCreate(mqtt_output_connect_task, "nukoevi_mqtt", _relay_connect_stack_size, nullptr,
+                    _relay_connect_task_priority, nullptr) != pdPASS) {
         _mqtt_output_connecting = false;
         mclog::tagWarn("NUKOEVI", "MQTT output receiver task failed");
     }
@@ -1676,7 +1756,6 @@ static void begin_xiaozhi_voice_input()
         publish_mqtt_state("mic.debounced", "ignored");
         return;
     }
-    handle_mqtt_output_connection_watchdog(now);
     if (GetHAL().getWifiStatus() == WifiStatus::None) {
         set_listen_indicator_requested(false);
         set_mic_button_state_requested(MicButtonState::Idle);
@@ -1687,7 +1766,7 @@ static void begin_xiaozhi_voice_input()
     _last_llm_request_at = now;
     _audio_ws_requested = false;
     _audio_ws_close_requested = true;
-    close_audio_ws_receiver();
+    ++_audio_ws_generation;
     clear_pending_assistant_audio();
     _mic_press_active = true;
     _mic_pressed_at = now;
@@ -2336,10 +2415,8 @@ static bool send_evictl_chat_prompt(uint32_t request_id, bool has_image, std::st
     return post_evictl_bridge_json(doc, &response);
 }
 
-static void evictl_camera_task(void* arg)
+static void send_evictl_camera_request(uint32_t request_id)
 {
-    const uint32_t request_id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
-
     update_llm_status("カメラ撮影中");
     const bool has_image = send_evictl_camera_capture(request_id);
     update_llm_status("evictl送信中");
@@ -2347,7 +2424,6 @@ static void evictl_camera_task(void* arg)
     std::string response;
     if (!send_evictl_chat_prompt(request_id, has_image, response)) {
         finish_llm_request(request_id, "evictl send failed");
-        vTaskDelete(nullptr);
         return;
     }
 
@@ -2355,7 +2431,13 @@ static void evictl_camera_task(void* arg)
         response = "evictlへ送信しました";
     }
     finish_llm_request(request_id, response);
+}
 
+static void evictl_camera_task(void* arg)
+{
+    const auto request_id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+    // Release the response string before FreeRTOS discards this task's stack.
+    send_evictl_camera_request(request_id);
     vTaskDelete(nullptr);
 }
 
@@ -2684,7 +2766,7 @@ static bool update_sleep_animation(uint32_t now)
 
 AppNukoevi::AppNukoevi()
 {
-    setAppInfo().name = "NUKOEVI";
+    setAppInfo().name = "YONARO";
     static auto icon = assets::get_image("nukoevi_icon.bin");
     setAppInfo().icon = (void*)&icon;
 
@@ -2699,6 +2781,7 @@ void AppNukoevi::onCreate()
 
 void AppNukoevi::onOpen()
 {
+    _view_open = true;
     mclog::tagInfo(getAppInfo().name, "on open");
     development_control::open();
     GetHAL().setBackLightBrightness(_nukoevi_backlight_brightness, false);
@@ -2848,7 +2931,7 @@ void AppNukoevi::onOpen()
         _active_chat_request_id = 0;
     });
 
-    view::create_home_indicator([&]() { close(); }, 0xF8C489, 0x4A241A, lv_screen_active());
+    view::create_home_indicator([&]() { close(); }, 0xF8C489, 0x4A241A);
 }
 
 static void handle_head_pet_motion()
@@ -2940,6 +3023,18 @@ void AppNukoevi::onRunning()
         return;
     }
 
+    const auto now = GetHAL().millis();
+    if (!_relay_time_sync_started && GetHAL().getWifiStatus() != WifiStatus::None) {
+        // HTTPS must have a valid clock before contacting the relay. The
+        // background conversation path does not run startNetwork().
+        GetHAL().startSntp();
+        _relay_time_sync_started = true;
+    }
+    handle_mqtt_output_connection_watchdog(now);
+    flush_relay_publications();
+    ensure_audio_ws_receiver();
+    handle_pending_xiaozhi_stop(now);
+
     LvglLockGuard lock;
     view::update_home_indicator();
     update_development_control();
@@ -2948,11 +3043,7 @@ void AppNukoevi::onRunning()
     GetStackChan().update();
     update_wifi_button();
     update_battery_indicator();
-    const auto now                      = GetHAL().millis();
-    handle_mqtt_output_connection_watchdog(now);
     process_mqtt_output_messages();
-    ensure_audio_ws_receiver();
-    handle_pending_xiaozhi_stop(now);
     publish_touch_point();
     handle_mic_touch_release_fallback();
 
@@ -3026,9 +3117,18 @@ void AppNukoevi::onRunning()
 
 void AppNukoevi::onClose()
 {
+    _view_open = false;
     mclog::tagInfo(getAppInfo().name, "on close");
     development_control::close();
     request_xiaozhi_stop_listening("screen_close");
+    _audio_ws_requested = false;
+    close_audio_ws_receiver();
+    clear_pending_assistant_audio();
+    {
+        std::lock_guard<std::mutex> outbox_lock(_relay_outbox_mutex);
+        while (!_relay_outbox.empty()) _relay_outbox.pop();
+        _relay_outbox_bytes = 0;
+    }
 
     LvglLockGuard lock;
 
@@ -3102,14 +3202,6 @@ void AppNukoevi::onClose()
     _caption_panel = nullptr;
     _listen_indicator = nullptr;
     _listen_indicator_dot = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(_audio_ws_mutex);
-        if (_audio_ws_client) {
-            _audio_ws_client->Close();
-            _audio_ws_client.reset();
-        }
-    }
-    _audio_ws_connecting = false;
     _mqtt_output_connected = false;
     _mqtt_output_disconnected_at = 0;
     _caption_visible = false;
