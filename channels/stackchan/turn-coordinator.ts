@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { canonicalDeviceId } from "./device-identity";
 
-const deviceKey = (value: string) => /^(?:[0-9a-f]{12}|(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2})$/i.test(value)
-  ? value.replace(/[:-]/g, "").toLowerCase() : value;
+const deviceKey = (value: string) => canonicalDeviceId(value) || value;
 
 export type TurnToken = Readonly<{
   requestId: string;
@@ -37,6 +37,10 @@ export class TurnCoordinator {
   }
 
   current(token: TurnToken) { return this.devices.get(deviceKey(token.deviceId))?.token === token; }
+  outputSignal(token: TurnToken) {
+    const entry = this.devices.get(deviceKey(token.deviceId));
+    return entry?.token === token ? entry.outputController.signal : AbortSignal.abort();
+  }
   pending(deviceId: string) { return this.devices.get(deviceKey(deviceId))?.settled === false; }
   find(requestId: string) {
     return Array.from(this.devices.values()).find((entry) => entry.token.requestId === requestId)?.token;
