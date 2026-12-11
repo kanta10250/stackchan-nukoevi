@@ -135,6 +135,8 @@ if CONNECT_RELAY:
         raise RuntimeError('Development and conversation tokens must differ')
     additions = {'STACKCHAN_DEVELOPMENT_URL': 'http://127.0.0.1:18081',
                  'STACKCHAN_DEVELOPMENT_PROJECT': 'web-app', 'STACKCHAN_DEVELOPMENT_TOKEN': worker_token}
+    if variables.get('STACKCHAN_REMOTE_ENABLED') == '1' and not variables.get('STACKCHAN_REMOTE_DEVICE_TOKEN'):
+        additions['STACKCHAN_REMOTE_DEVICE_TOKEN'] = secrets.token_urlsafe(48)
     for name, value in additions.items():
         if name in variables and variables[name] != value:
             raise RuntimeError('Existing development relay settings require review')
@@ -283,7 +285,7 @@ def main():
             names = ['server.ts', 'codex-assistant.ts', 'codex-policy.ts', 'turn-coordinator.ts',
                      'child-command.ts', 'relay-security.ts', 'mqtt-broker.ts', 'development-client.ts',
                      'development-bridge.ts', 'development-jobs.ts', 'voicevox.ts', 'opus-stream.ts',
-                     'calendar-contract.ts', 'calendar-bridge.ts', 'google-calendar.ts', 'calendar-auth.ts',
+                     'calendar-contract.ts', 'calendar-bridge.ts', 'google-calendar.ts', 'calendar-auth.ts', 'remote-relay.ts',
                      'bounded-json.ts', 'audio-format.ts', 'device-identity.ts', 'socket-owners.ts', 'private-state.ts']
             payload['relay'] = {name: (CHANNEL / name).read_text() for name in names}
             payload['baseline'] = {}

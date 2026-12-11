@@ -109,7 +109,8 @@ for (const mode of ["off", "stackchan-api", "open-jtalk", "voicevox"] as const) 
   });
   const httpPort = await freePort();
   const mqttPort = await freePort();
-  const deviceToken = "d".repeat(40), adminToken = "a".repeat(40);
+  const remotePort = await freePort();
+  const deviceToken = "d".repeat(40), adminToken = "a".repeat(40), remoteToken = "r".repeat(40);
   const requests = join(directory, "requests.jsonl");
   const wrapper = join(directory, "fake-codex");
   writeFileSync(wrapper, `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(join(import.meta.dir, "fake-codex-server.ts"))} ${shellQuote(requests)}\n`);
@@ -144,6 +145,9 @@ for (const mode of ["off", "stackchan-api", "open-jtalk", "voicevox"] as const) 
       STACKCHAN_DEVICE_TOKEN: deviceToken, STACKCHAN_ADMIN_TOKEN: adminToken,
       STACKCHAN_RELAY_STATE_PATH: statePath, STACKCHAN_CODEX_STATE_DIR: join(directory, "conversation"),
       STACKCHAN_UPSTREAM_OTA_URL: `http://127.0.0.1:${upstream.port}/ota/`,
+      STACKCHAN_REMOTE_ENABLED: mode === "off" ? "1" : "0", STACKCHAN_REMOTE_PORT: String(remotePort),
+      STACKCHAN_REMOTE_ORIGIN: "https://example.tailnet.ts.net:8443", STACKCHAN_REMOTE_DEVICE_ID: "441bf6e283d8",
+      STACKCHAN_REMOTE_DEVICE_TOKEN: remoteToken,
       STACKCHAN_CALENDAR_ENABLED: mode === "off" ? "1" : "0", STACKCHAN_GOOGLE_CALENDAR_CREDENTIALS: credentialsPath,
       STACKCHAN_CALENDAR_STATE_DIR: join(directory, "calendar-state"), STACKCHAN_TEST_GOOGLE_LOG: calendarWrites,
       STACKCHAN_CODEX_BIN: wrapper, STACKCHAN_IRODORI_TTS_ENABLED: withTts ? "1" : "0",
@@ -161,6 +165,8 @@ for (const mode of ["off", "stackchan-api", "open-jtalk", "voicevox"] as const) 
   const messages: Record<string, unknown>[] = [];
   const mqttReplies: Record<string, unknown>[] = [];
   let device: WebSocket | undefined;
+  let remotePeer: WebSocket | undefined;
+  const remoteMessages: Record<string, unknown>[] = [];
   let audio: WebSocket | undefined;
   let otherAudio: WebSocket | undefined;
   let otherAudioMessages = 0;
@@ -178,6 +184,30 @@ for (const mode of ["off", "stackchan-api", "open-jtalk", "voicevox"] as const) 
     });
     expect((await fetch(`${url}/health`)).status).toBe(401);
     expect((await fetch(`${url}/health`, { headers: { Authorization: `Bearer ${deviceToken}` } })).status).toBe(401);
+    if (mode === "off") {
+      const remoteUrl = `http://127.0.0.1:${remotePort}`;
+      const deviceHeaders = { Authorization: `Bearer ${remoteToken}`, "Device-Id": "441BF6E283D8" };
+      expect((await fetch(remoteUrl + "/device/development", {
+        headers: { ...deviceHeaders, Authorization: `Bearer ${deviceToken}` },
+      })).status).toBe(401);
+      for (const path of ["/health", "/v1/chat/completions", "/debug/stackchan/voice-turn"])
+        expect((await fetch(remoteUrl + path, { headers: deviceHeaders })).status).toBe(401);
+      expect((await fetch(remoteUrl + "/health", { headers: { ...deviceHeaders, Authorization: `Bearer ${adminToken}` } })).status).toBe(401);
+      const ota = await (await fetch(remoteUrl + "/ota/", { method: "POST",
+        headers: { ...deviceHeaders, Cookie: "private-cookie", "X-Forwarded-For": "private-origin" }, body: "{}" })).json() as any;
+      expect(ota.websocket.url).toBe("wss://example.tailnet.ts.net:8443/xiaozhi");
+      expect(ota.websocket.token).toBe(remoteToken);
+      expect(ota).not.toHaveProperty("firmware"); expect(ota).not.toHaveProperty("mqtt");
+      remotePeer = new WebSocket(`ws://127.0.0.1:${remotePort}/device/events`, { headers: deviceHeaders });
+      remotePeer.onmessage = (event) => remoteMessages.push(JSON.parse(String(event.data)));
+      await new Promise<void>((resolve, reject) => {
+        remotePeer!.onopen = () => resolve(); remotePeer!.onerror = () => reject(new Error("Remote event channel failed"));
+      });
+      remotePeer.send(JSON.stringify({ topic: "nukoevi/input/text", payload: JSON.stringify({ type: "input.text",
+        device_id: "441bf6e283d8", text: "legacy-not-a-second-provider-input" }) }));
+      await Bun.sleep(30);
+      expect(calls().filter((call) => call.method === "turn/start")).toHaveLength(0);
+    }
     device = new WebSocket(`ws://127.0.0.1:${httpPort}/xiaozhi`, { headers: {
       Authorization: `Bearer ${deviceToken}`, "Device-Id": "44:1b:f6:e2:83:d8",
     } });
@@ -225,6 +255,10 @@ for (const mode of ["off", "stackchan-api", "open-jtalk", "voicevox"] as const) 
     device.send(JSON.stringify({ type: "listen", state: "start" }));
     device.send(JSON.stringify({ type: "listen", state: "stop" }));
     await until(() => messages.some((m) => isReply(m) && m.text === firstText));
+    if (remotePeer) {
+      await until(() => remoteMessages.some((m) => m.topic === "nukoevi/output/text"));
+      expect(remoteMessages.some((m) => JSON.parse(String(m.payload)).text === firstText)).toBe(true);
+    }
     if (["open-jtalk", "voicevox"].includes(mode)) {
       await until(() => messages.some((m) => m.type === "audio.stop"));
       // The device closes its audio socket at stop: one reply must use one stream.
@@ -385,7 +419,7 @@ for (const mode of ["off", "stackchan-api", "open-jtalk", "voicevox"] as const) 
     expect(messages.some((message) => message.text === "forged")).toBe(false);
     expect(mqttReplies.some((message) => message.text === "forged")).toBe(false);
   } finally {
-    device?.close(); audio?.close(); otherAudio?.close(); client?.end(true);
+    device?.close(); audio?.close(); otherAudio?.close(); remotePeer?.close(); client?.end(true);
     relay.kill("SIGTERM");
     await relay.exited;
     releaseSlow?.();
