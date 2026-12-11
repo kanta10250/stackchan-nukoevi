@@ -13,78 +13,63 @@
 #include <hal/hal.h>
 #include <memory>
 #include <lvgl.h>
+#include "bottom_swipe.h"
 
 using namespace smooth_ui_toolkit;
 using namespace smooth_ui_toolkit::lvgl_cpp;
 
-/**
- * @brief
- *
- */
+// Own only this indicator's subscription; never replace the shared input reader.
 class HomeGesture {
 public:
     std::function<void(void)> onGesture;
 
-    HomeGesture() : _is_tracking(false), _last_state(LV_INDEV_STATE_REL)
+    HomeGesture() : _indev(GetHAL().lvTouchpad)
     {
+        if (_indev) {
+            // Input events retain a short swipe even between owning app updates.
+            lv_indev_add_event_cb(_indev, handle_input, LV_EVENT_ALL, this);
+        }
     }
 
-    void init()
+    ~HomeGesture()
     {
-        _is_tracking      = false;
-        _last_state       = LV_INDEV_STATE_REL;
-        _screen_height    = 240;
-        _bottom_threshold = 20;  // 距离底部 20 像素内触发
-        _swipe_min_dist   = 50;  // 向上滑动至少 50 像素才触发
-    }
-
-    void update()
-    {
-        lv_indev_t* indev = GetHAL().lvTouchpad;
-        if (!indev) {
-            return;
+        if (_indev) {
+            lv_indev_remove_event_cb_with_user_data(_indev, handle_input, this);
         }
-
-        lv_indev_state_t state = lv_indev_get_state(indev);
-        lv_point_t curr_point;
-        lv_indev_get_point(indev, &curr_point);
-
-        // 1. 按下瞬间 (Transition: Released -> Pressed)
-        if (state == LV_INDEV_STATE_PR && _last_state == LV_INDEV_STATE_REL) {
-            // 只有在按下那一刻就在底部，才标记为追踪开始
-            if (curr_point.y >= (_screen_height - _bottom_threshold) && curr_point.y >= 0) {
-                _start_point = curr_point;
-                _is_tracking = true;
-            } else {
-                _is_tracking = false;  // 按下位置不对，此次滑动全程忽略
-            }
-        }
-        // 2. 抬起瞬间 (Transition: Pressed -> Released)
-        else if (state == LV_INDEV_STATE_REL && _last_state == LV_INDEV_STATE_PR) {
-            if (_is_tracking) {
-                int delta_y = _start_point.y - curr_point.y;  // 向上滑为正
-                int delta_x = abs(curr_point.x - _start_point.x);
-
-                // 判断标准：向上位移足够，且角度偏垂直
-                if (delta_y > _swipe_min_dist && delta_y > delta_x) {
-                    if (onGesture) {
-                        onGesture();
-                    }
-                }
-                _is_tracking = false;  // 重置追踪状态
-            }
-        }
-
-        _last_state = state;  // 更新状态机
     }
 
 private:
-    bool _is_tracking;
-    lv_indev_state_t _last_state;  // 记录上一帧的状态
-    lv_point_t _start_point;
-    int _screen_height;
-    int _bottom_threshold;
-    int _swipe_min_dist;
+    lv_indev_t* _indev;
+    view::BottomSwipe _swipe;
+
+    static void handle_input(lv_event_t* event)
+    {
+        auto* self      = static_cast<HomeGesture*>(lv_event_get_user_data(event));
+        const auto code = lv_event_get_code(event);
+        if (code == LV_EVENT_DELETE) {
+            self->_indev = nullptr;
+            self->_swipe.reset();
+            return;
+        }
+        if (code == LV_EVENT_INDEV_RESET) {
+            self->_swipe.reset();
+            return;
+        }
+        if (!self->_indev || (code != LV_EVENT_PRESSED && code != LV_EVENT_RELEASED)) return;
+
+        lv_point_t point;
+        lv_indev_get_point(self->_indev, &point);
+        if (code == LV_EVENT_PRESSED) {
+            auto* display = lv_indev_get_display(self->_indev);
+            if (!display) {
+                self->_swipe.reset();
+                return;
+            }
+            self->_swipe.press(point.x, point.y, lv_display_get_vertical_resolution(display));
+        } else if (self->_swipe.release(point.x, point.y) && self->onGesture) {
+            self->onGesture();
+        }
+    }
 };
 
 /**
@@ -148,6 +133,7 @@ public:
 
     void show()
     {
+        _hide_mask_flag = false;
         _bg_mask->moveForeground();
         _bg_mask->setHidden(false);
         _pos_y_anim = _pos_y_show;
@@ -200,8 +186,8 @@ public:
     void init(lv_obj_t* parent, uint32_t colorButton, uint32_t colorBorder)
     {
         _home_gesture            = std::make_unique<HomeGesture>();
-        _home_gesture->onGesture = [&]() { handle_home_gesture(); };
-        _home_gesture->init();
+        // The LVGL callback only records input. The app loop owns UI and close.
+        _home_gesture->onGesture = [this]() { _gesture_requested = true; };
 
         _home_button = std::make_unique<HomeButton>(parent, colorButton, colorBorder);
         _home_button->show();
@@ -211,20 +197,28 @@ public:
 
     void update()
     {
-        _home_gesture->update();
+        if (_gesture_requested) {
+            _gesture_requested = false;
+            handle_home_gesture();
+        }
         _home_button->update();
         update_home_button_visibility();
         check_go_home();
     }
 
 private:
+    // Keep startup unobtrusive, but leave longer to press Home after a gesture.
+    static constexpr uint32_t initial_button_duration_ms = 1600;
+    static constexpr uint32_t gesture_button_duration_ms = 3000;
     std::unique_ptr<HomeGesture> _home_gesture;
     std::unique_ptr<HomeButton> _home_button;
     uint32_t _button_show_tick = 0;
     bool _is_first_show        = true;
+    bool _gesture_requested    = false;
 
     void handle_home_gesture()
     {
+        _is_first_show = false;
         _home_button->show();
         _button_show_tick = GetHAL().millis();
     }
@@ -232,7 +226,8 @@ private:
     void update_home_button_visibility()
     {
         if (!_home_button->isHidden()) {
-            if (GetHAL().millis() - _button_show_tick > (_is_first_show ? 1600 : 3000)) {
+            const auto visible_duration_ms = _is_first_show ? initial_button_duration_ms : gesture_button_duration_ms;
+            if (GetHAL().millis() - _button_show_tick > visible_duration_ms) {
                 _is_first_show = false;
                 _home_button->hide();
             }
@@ -257,12 +252,14 @@ namespace view {
 
 static std::unique_ptr<HomeIndicator> _home_indicator;
 
-void create_home_indicator(std::function<void(void)> onGoHome, uint32_t colorButton, uint32_t colorBorder,
-                           lv_obj_t* parent)
+void create_home_indicator(std::function<void(void)> onGoHome, uint32_t colorButton, uint32_t colorBorder)
 {
+    // Destroy the old subscription before reusing a top-layer overlay.
+    _home_indicator.reset();
     _home_indicator           = std::make_unique<HomeIndicator>();
     _home_indicator->onGoHome = onGoHome;
-    _home_indicator->init(parent, colorButton, colorBorder);
+    // Settings workers can create full-screen panels after the app opens.
+    _home_indicator->init(lv_layer_top(), colorButton, colorBorder);
 }
 
 void update_home_indicator()
