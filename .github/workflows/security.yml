@@ -66,6 +66,7 @@ jobs:
       - run: sh tools/test-wifi-provisioning.sh
       - run: sh tools/test-development-control.sh
       - run: sh tools/test-home-gesture.sh
+      - run: sh tools/test-power-status.sh
   go:
     runs-on: ubuntu-latest
     timeout-minutes: 20
