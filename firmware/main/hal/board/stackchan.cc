@@ -17,6 +17,8 @@
 #include <esp_lcd_ili9341.h>
 #include <esp_timer.h>
 #include <algorithm>
+#include <mutex>
+#include "battery_status.h"
 #include "stackchan_camera.h"
 #include "hal_bridge.h"
 
@@ -114,15 +116,16 @@ public:
         return true;
     }
 
-    bool IsExternalPowerConnected()
+    esp_err_t ReadBatteryStatus(battery_status::Status& status)
     {
-        const uint8_t power_status      = ReadReg(0x01);
-        const uint8_t current_direction = (power_status & 0b01100000) >> 5;
-        const bool is_charging_done     = (power_status & 0b00000111) == 0b00000100;
-
-        // Treat any non-discharging state as externally powered so a plugged-in cable
-        // still counts even after the battery is full.
-        return current_direction != 2 || is_charging_done;
+        esp_err_t error  = ESP_OK;
+        const bool valid = battery_status::read(
+            [&](uint8_t reg, uint8_t& value) {
+                error = TryReadRegs(reg, &value, 1);
+                return error == ESP_OK;
+            },
+            status);
+        return valid ? ESP_OK : error == ESP_OK ? ESP_ERR_INVALID_RESPONSE : error;
     }
 };
 
@@ -248,6 +251,12 @@ private:
     hal_bridge::XiaozhiConfig_t xiaozhi_config_;
     bool last_power_save_enabled_      = false;
     int64_t last_power_state_check_ms_ = 0;
+    std::mutex battery_status_mutex_;
+    battery_status::Status battery_status_;
+    int64_t battery_status_updated_ms_ = 0;
+    // Allow a few missed timer polls; stale values must not look like fresh
+    // charging/discharging information when I2C transactions fail.
+    static constexpr int64_t kBatteryStatusMaxAgeMs = 5 * kPowerStatePollIntervalMs;
 
     bool ShouldEnablePowerSave(bool has_external_power, bool is_discharging) const
     {
@@ -276,7 +285,18 @@ private:
         }
         last_power_state_check_ms_ = now_ms;
 
-        UpdatePowerSaveEnabled(pmic_->IsExternalPowerConnected(), pmic_->IsDischarging());
+        battery_status::Status status;
+        const auto error = pmic_->ReadBatteryStatus(status);
+        if (error != ESP_OK) {
+            ESP_LOGW(TAG, "Battery status read failed: %s", esp_err_to_name(error));
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(battery_status_mutex_);
+            battery_status_            = status;
+            battery_status_updated_ms_ = now_ms;
+        }
+        UpdatePowerSaveEnabled(status.external_power, status.discharging);
     }
 
     void InitializePowerSaveTimer()
@@ -303,7 +323,7 @@ private:
             GetBacklight()->RestoreBrightness();
         });
         power_save_timer_->OnShutdownRequest([this]() { pmic_->PowerOff(); });
-        UpdatePowerSaveEnabled(pmic_->IsExternalPowerConnected(), pmic_->IsDischarging());
+        PollPowerSaveState();
     }
 
     void InitializeI2c()
@@ -539,15 +559,15 @@ public:
 
     virtual bool GetBatteryLevel(int& level, bool& charging, bool& discharging) override
     {
-        static bool last_discharging = false;
-        charging                     = pmic_->IsCharging();
-        discharging                  = pmic_->IsDischarging();
-        if (discharging != last_discharging) {
-            power_save_timer_->SetEnabled(discharging);
-            last_discharging = discharging;
+        // The timer owns I2C polling; UI callers only copy a recent snapshot.
+        std::lock_guard<std::mutex> lock(battery_status_mutex_);
+        if (battery_status_updated_ms_ == 0 ||
+            esp_timer_get_time() / 1000 - battery_status_updated_ms_ > kBatteryStatusMaxAgeMs) {
+            return false;
         }
-
-        level = pmic_->GetBatteryLevel();
+        level       = battery_status_.level;
+        charging    = battery_status_.charging;
+        discharging = battery_status_.discharging;
         return true;
     }
 
