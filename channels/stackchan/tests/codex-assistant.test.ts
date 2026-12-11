@@ -19,6 +19,23 @@ afterEach(() => {
 });
 
 describe("Codex companion", () => {
+  test("calendar planning uses one provider turn without granting tools or sharing developer state", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "calendar-assistant-test-"));
+    directories.push(stateDir);
+    const requests = join(stateDir, "requests.jsonl");
+    const assistant = new CodexAssistant({ stateDir, calendarEnabled: true,
+      command: [process.execPath, join(import.meta.dir, "fake-codex-server.ts"), requests] });
+    instances.push(assistant);
+    const answer = await assistant.respond("calendar-create");
+    expect(answer.calendar?.kind).toBe("create");
+    const calls = readFileSync(requests, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    expect(calls.filter((call) => call.method === "turn/start")).toHaveLength(1);
+    expect(calls.find((call) => call.method === "thread/start").params.permissions).toBe("stackchan_conversation");
+    expect(calls.find((call) => call.method === "turn/start").params.input[0].text).toContain("Asia/Tokyo");
+    expect(await assistant.reply("hello")).toBe("hello");
+    expect(() => new CodexAssistant({ stateDir, developerMode: true, calendarEnabled: true })).toThrow("Development cannot");
+    await expect(create().assistant.reply("unsolicited-calendar")).rejects.toThrow();
+  });
   test("development uses a separate workspace, permission profile and history", async () => {
     const conversation = create();
     await conversation.assistant.reply("remember-test 覚えて");

@@ -283,6 +283,7 @@ def main():
             names = ['server.ts', 'codex-assistant.ts', 'codex-policy.ts', 'turn-coordinator.ts',
                      'child-command.ts', 'relay-security.ts', 'mqtt-broker.ts', 'development-client.ts',
                      'development-bridge.ts', 'development-jobs.ts', 'voicevox.ts', 'opus-stream.ts',
+                     'calendar-contract.ts', 'calendar-bridge.ts', 'google-calendar.ts', 'calendar-auth.ts',
                      'bounded-json.ts', 'audio-format.ts', 'device-identity.ts', 'socket-owners.ts', 'private-state.ts']
             payload['relay'] = {name: (CHANNEL / name).read_text() for name in names}
             payload['baseline'] = {}
