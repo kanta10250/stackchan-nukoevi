@@ -23,6 +23,8 @@ import { RelaySecurity } from "./relay-security";
 import { EmbeddedMqttBroker } from "./mqtt-broker";
 import { writePrivate } from "./private-state";
 import { z } from "zod";
+import { GoogleCalendar } from "./google-calendar";
+import { CalendarBridge } from "./calendar-bridge";
 import { SocketOwners } from "./socket-owners";
 import { boundedJson } from "./bounded-json";
 
@@ -168,6 +170,10 @@ if (codexMode && (!deviceIp || !deviceToken || !adminToken))
 const security = new RelaySecurity(deviceIp, deviceToken, adminToken);
 const turns = new TurnCoordinator();
 const socketOwners = new SocketOwners<ServerWebSocket<StackChanConnection>>();
+const calendarEnabled = codexMode && process.env.STACKCHAN_CALENDAR_ENABLED === "1";
+const calendar = calendarEnabled ? new CalendarBridge(new GoogleCalendar({
+  credentialsPath: process.env.STACKCHAN_GOOGLE_CALENDAR_CREDENTIALS ?? `${homedir()}/.config/stackchan/google-calendar.json`,
+}), process.env.STACKCHAN_CALENDAR_STATE_DIR ?? `${homedir()}/.local/state/stackchan-calendar`) : undefined;
 const development = codexMode && process.env.STACKCHAN_DEVELOPMENT_URL
   ? new DevelopmentBridge(new DevelopmentClient(process.env.STACKCHAN_DEVELOPMENT_URL,
     process.env.STACKCHAN_DEVELOPMENT_TOKEN ?? "", process.env.STACKCHAN_DEVELOPMENT_PROJECT ?? "web-app"))
@@ -176,6 +182,7 @@ const codex = codexMode ? new CodexAssistant({
   stateDir: process.env.STACKCHAN_CODEX_STATE_DIR ?? `${homedir()}/.local/state/stackchan-codex-conversation`,
   timeoutMs: assistantTimeoutMs,
   log: (message) => log(message),
+  calendarEnabled,
 }) : undefined;
 const upstreamMessageSchema = z.object({
   type: z.string().min(1).max(64),
@@ -843,6 +850,8 @@ async function publishMqttOutput(event: NukoeviMqttEvent, audioReady = false) {
   const output = synchronizeSpeechCaption() && !audioReady && event.type === "output.text"
     ? { ...event, type: "audio.prepare", text: "..." } : event;
   await publishMqtt(mqttOutputTopic, output);
+  if (output.type === "output.text" && output.correlation_id && canOutput(output.correlation_id))
+    calendar?.offered(output.correlation_id);
 }
 
 async function speakFastProvisionalReply(requestId: string, sessionId: string, deviceId: string) {
@@ -2340,12 +2349,20 @@ async function askClaude(
     if (codex) {
       const developmentReply = await development?.speech(id, deviceId, text);
       if (developmentReply !== undefined) {
+        calendar?.disconnect(token.connectionId);
         return { text: developmentReply, speechHandled: false };
       }
-      const response = await codex.reply(text, undefined, signal);
+      if (calendar && socket) {
+        const confirmed = await calendar.consume(text, token, signal);
+        if (confirmed !== undefined) return { text: confirmed, speechHandled: false };
+      }
+      const answer = await codex.respond(text, undefined, signal);
       signal.throwIfAborted();
       const trace = turnTracesByRequest.get(id);
       if (trace) trace.replyToolAt = nowIso();
+      const response = answer.calendar ? calendar && socket
+        ? await calendar.perform(answer.calendar, text, token, signal)
+        : "予定の確認や追加は、接続済みの本体から依頼してね。" : answer.reply;
       return { text: response, speechHandled: false };
     }
     return new Promise<ClaudeReply>((resolve) => {
@@ -3030,6 +3047,7 @@ function serveRelay(bindHost: string, bindPort: number) {
         const last = recentMqttAudioPublishes.at(-1);
         const latestTurn = recentTurnTraces.at(-1);
         return Response.json({ agentTransport: "codex",
+          calendar: { available: true, enabled: calendarEnabled },
           codex: { ready: codex?.status().ready, busy: codex?.status().busy, model: codex?.status().model },
           clients: stackChanSockets.size,
           mqtt: { deviceConnections: secureBroker?.deviceIds().length ?? 0 },
@@ -3342,6 +3360,7 @@ function serveRelay(bindHost: string, bindPort: number) {
         }
         stackChanSockets.delete(ws);
         if (ws.data.connectionId) turns.cancelConnection(ws.data.connectionId);
+        if (ws.data.connectionId) calendar?.disconnect(ws.data.connectionId);
         ws.data.upstream?.close();
         clearXiaozhiListening("socket-close", ws.data.sessionId, ws.data.deviceId);
         log(`disconnected ${ws.data.deviceId} code=${code} reason=${reason}`);

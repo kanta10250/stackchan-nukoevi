@@ -2,6 +2,7 @@ import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const send = (message: unknown) => process.stdout.write(JSON.stringify(message) + "\n");
+const calendarDate = (offset: number) => new Date(Date.now() + offset + 9 * 3600000).toISOString().slice(0, 19) + "+09:00";
 let currentTurnId = "";
 let currentPrompt = "";
 let interruptAckPending = false;
@@ -59,6 +60,15 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     threadId, turn: { id: String(id), status: "failed", error: { message: "test provider failed" } },
   } }); }
   const answer = { reply: prompt, remember: [] as { key: string; value: string }[], forget: [] as string[] };
+  if (params.outputSchema?.properties?.calendar) Object.assign(answer, { calendar: prompt === "calendar-create"
+    ? { kind: "create", title: "面接", start: "2026-12-12T15:00:00+09:00", end: "2026-12-12T15:30:00+09:00" } : null });
+  if (params.outputSchema?.properties?.calendar && prompt.includes("calendar-runtime-create")) {
+    Object.assign(answer, { calendar: { kind: "create", title: "面接", start: calendarDate(86400000), end: calendarDate(88200000) } });
+  }
+  if (params.outputSchema?.properties?.calendar && prompt === "calendar-runtime-list") {
+    Object.assign(answer, { calendar: { kind: "list", from: calendarDate(0), to: calendarDate(86400000) } });
+  }
+  if (prompt === "unsolicited-calendar") Object.assign(answer, { calendar: { kind: "create", title: "unsafe", start: "invalid", end: "invalid" } });
   if (prompt === "remember-test 覚えて") answer.remember = [{ key: "favorite_color", value: "緑" }];
   if (prompt === "recall-test") answer.reply = text.includes('"favorite_color":"緑"') ? "緑" : "不明";
   if (prompt === "forget-test 忘れて") answer.forget = ["favorite_color"];

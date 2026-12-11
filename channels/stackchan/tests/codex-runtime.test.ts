@@ -116,7 +116,11 @@ for (const mode of ["off", "stackchan-api", "open-jtalk", "voicevox"] as const) 
   chmodSync(wrapper, 0o700);
   const statePath = join(directory, "upstream.json");
   writeFileSync(statePath, JSON.stringify({ stackchan: { url: `ws://127.0.0.1:${upstream.port}`, token: "cloud-fixture", version: 1 } }));
-  const preload = mode === "open-jtalk" ? ["--preload", join(import.meta.dir, "mock-open-jtalk.ts")] : [];
+  const preload = mode === "open-jtalk" ? ["--preload", join(import.meta.dir, "mock-open-jtalk.ts")]
+    : mode === "off" ? ["--preload", join(import.meta.dir, "mock-google-calendar.ts")] : [];
+  const credentialsPath = join(directory, "google.json"), calendarWrites = join(directory, "calendar-writes.jsonl");
+  writeFileSync(credentialsPath, JSON.stringify({ client_id: "fixture-client", client_secret: "fixture-secret",
+    refresh_token: "fixture-refresh" }), { mode: 0o600 });
   let developmentCalls = 0, developmentAborted = false;
   let finishDevelopment: (() => void) | undefined;
   const developmentToken = "e".repeat(48);
@@ -140,6 +144,8 @@ for (const mode of ["off", "stackchan-api", "open-jtalk", "voicevox"] as const) 
       STACKCHAN_DEVICE_TOKEN: deviceToken, STACKCHAN_ADMIN_TOKEN: adminToken,
       STACKCHAN_RELAY_STATE_PATH: statePath, STACKCHAN_CODEX_STATE_DIR: join(directory, "conversation"),
       STACKCHAN_UPSTREAM_OTA_URL: `http://127.0.0.1:${upstream.port}/ota/`,
+      STACKCHAN_CALENDAR_ENABLED: mode === "off" ? "1" : "0", STACKCHAN_GOOGLE_CALENDAR_CREDENTIALS: credentialsPath,
+      STACKCHAN_CALENDAR_STATE_DIR: join(directory, "calendar-state"), STACKCHAN_TEST_GOOGLE_LOG: calendarWrites,
       STACKCHAN_CODEX_BIN: wrapper, STACKCHAN_IRODORI_TTS_ENABLED: withTts ? "1" : "0",
       STACKCHAN_IRODORI_TTS_URL: `http://127.0.0.1:${tts.port}/synthesis`,
       STACKCHAN_VOICEVOX_URL: `http://127.0.0.1:${tts.port}`,
@@ -299,6 +305,34 @@ for (const mode of ["off", "stackchan-api", "open-jtalk", "voicevox"] as const) 
       }
     }
     if (developmentJobs) {
+      const insertions = () => {
+        try { return readFileSync(calendarWrites, "utf8").trim().split("\n").map((line) => JSON.parse(line)); }
+        catch { return []; }
+      };
+      const calendarVoice = async (text: string, expected: string) => {
+        const offset = messages.length;
+        transcript = text;
+        device!.send(JSON.stringify({ type: "listen", state: "start" }));
+        device!.send(JSON.stringify({ type: "listen", state: "stop" }));
+        await until(() => messages.slice(offset).some((message) => isReply(message) && String(message.text).includes(expected)));
+      };
+      const beforeCalendar = calls().filter((call) => call.method === "turn/start").length;
+      await calendarVoice("calendar-runtime-list", "サンプル予定");
+      await calendarVoice("calendar-runtime-create 予定を追加して", "はい、追加して");
+      expect(insertions()).toHaveLength(0);
+      await calendarVoice("はい", "はい");
+      expect(insertions()).toHaveLength(0);
+      await calendarVoice("calendar-runtime-create 予定を追加して", "はい、追加して");
+      const beforeConfirmation = calls().filter((call) => call.method === "turn/start").length;
+      await calendarVoice("はい、追加して", "追加したよ");
+      expect(insertions()).toHaveLength(1);
+      expect(insertions()[0].summary).toBe("面接");
+      expect(calls().filter((call) => call.method === "turn/start")).toHaveLength(beforeConfirmation);
+      expect(beforeConfirmation - beforeCalendar).toBe(4);
+      await client.publishAsync("nukoevi/input/text", JSON.stringify({ id: "legacy-calendar", type: "input.text",
+        device_id: "441bf6e283d8", text: "はい、追加して" }));
+      await calendarVoice("はい、追加して", "はい、追加して");
+      expect(insertions()).toHaveLength(1);
       const control = (action: string, extra: Record<string, string> = {}) => fetch(url + "/device/development", {
         method: "POST", headers: { Authorization: "Bearer " + deviceToken,
           "Device-Id": "44:1b:f6:e2:83:d8", "Content-Type": "application/json", ...extra },
